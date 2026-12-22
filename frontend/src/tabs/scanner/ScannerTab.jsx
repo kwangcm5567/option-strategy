@@ -52,7 +52,7 @@ function ScannerLoading() {
           正在扫描全市场期权…
         </p>
         <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-          首次扫描约需 <strong style={{ color: '#f59e0b' }}>1–3 分钟</strong>，之后 1 小时内直接读缓存（秒开）
+          首次扫描约需 <strong style={{ color: '#f59e0b' }}>1–3 分钟</strong>，之后 30 分钟内直接读缓存（秒开）
         </p>
       </div>
       <div style={{ width: '100%', maxWidth: 420 }}>
@@ -117,6 +117,10 @@ function loadTodayScan(endpoint) {
     return null;
   }
 }
+
+const formatScanTime = (iso) => new Date(iso).toLocaleString('zh-CN', {
+  month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
+});
 
 export default function ScannerTab() {
   const [etfOnly, setEtfOnly] = useState(false);
@@ -439,14 +443,14 @@ function MarketScanner() {
       {/* 数据源标注 */}
       {!loading && !error && data?.source && rawOptions.length > 0 && (
         <p style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', marginBottom: '0.5rem' }}>
-          数据源：{SOURCE_LABELS[data.source] || data.source}
+          数据源：{SOURCE_LABELS[data.source] || data.source} · 扫描时间：{formatScanTime(data.updatedAt)}
         </p>
       )}
 
       {/* 缓存提示 */}
       {!loading && !error && data?.cached && !data.refreshing && (
         <p style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: '1rem' }}>
-          📦 数据来自缓存（1 小时内有效）· 点击「刷新数据」重新扫描
+          📦 数据来自缓存 · 超过 30 分钟会自动重新扫描，也可以点「刷新数据」
         </p>
       )}
 
@@ -513,7 +517,7 @@ function MarketScanner() {
             {displayOptions.length > 0 && (
               <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', marginBottom: '1rem', flexWrap: 'wrap' }}>
                 <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', margin: 0 }}>
-                  找到 {displayOptions.length} 个符合条件的期权，按综合评分排列；到期前有财报的排在最后
+                  找到 {displayOptions.length} 个符合条件的期权，按综合评分排列；买卖价差过大的排后面，到期前有财报的排最后
                 </p>
                 {hiddenEarningsCount > 0 && (
                   <span style={{ fontSize: '0.75rem', color: '#fca5a5', background: 'rgba(239,68,68,0.1)', border: '1px solid rgba(239,68,68,0.25)', padding: '0.15rem 0.5rem', borderRadius: '999px' }}>

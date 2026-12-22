@@ -4,6 +4,7 @@
 import logging
 import math
 import os
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -14,7 +15,7 @@ import pandas as pd
 import requests
 import yfinance as yf
 
-from . import cboe, chains
+from . import cboe, chains, finnhub
 from .greeks import calc_black_scholes, calc_iv_rank, calc_expected_move, calc_p50, prob_above, trading_days
 from .simple import SIMPLE_TICKERS, evaluate_put
 from .vol import _atm_iv
@@ -47,6 +48,7 @@ TICKERS = [
 
 # ETF 没有财报，跳过财报日历查询（否则 yfinance 返回一堆 404 噪音）
 ETFS = {"SPY", "QQQ", "IWM", "GLD"}
+WIDE_SPREAD_PCT = 10   # 买卖价差超过权利金的这个比例就排到后面（与简单模式的上限一致）
 
 
 # ─── 过滤门槛（三档，调参只改这里）──────────────────────────────────────────
@@ -96,9 +98,10 @@ FILTER_PROFILES = {
     ),
 }
 
-# ─── 批量拉取财报日期（FMP 优先，yfinance fallback）────────────────────────
+# ─── 批量拉取财报日期（Finnhub 优先，FMP / yfinance 补缺）──────────────────
 
 _EARNINGS_TTL = 3600
+_earnings_lock = threading.Lock()   # 同时开始的扫描共用一次查询，避免超出来源的频率限制
 _earnings_cache: tuple[float, dict[str, date]] = (0.0, {})
 
 
@@ -106,16 +109,17 @@ def _fetch_earnings_map() -> dict[str, int]:
     """返回 {symbol: 距下一次财报的天数}；查不到日期的不在结果里，调用方须标为未知。"""
     global _earnings_cache
     today = datetime.now(ZoneInfo("America/New_York")).replace(tzinfo=None)
-    saved_at, dates = _earnings_cache
-    if not dates or time.time() - saved_at > _EARNINGS_TTL:
-        # 这次没查到的沿用上次查到的日期
-        dates = {**dates, **{sym: today.date() + timedelta(days=d) for sym, d in _load_earnings_days(today).items()}}
-        _earnings_cache = (time.time(), dates)
+    with _earnings_lock:
+        saved_at, dates = _earnings_cache
+        if not dates or time.time() - saved_at > _EARNINGS_TTL:
+            # 这次没查到的沿用上次查到的日期
+            dates = {**dates, **{sym: today.date() + timedelta(days=d) for sym, d in _load_earnings_days(today).items()}}
+            _earnings_cache = (time.time(), dates)
     return {sym: (d - today.date()).days for sym, d in dates.items() if d >= today.date()}
 
 
 def _load_earnings_days(today: datetime) -> dict[str, int]:
-    """1 次 FMP API 覆盖全部标的，缺的再逐个查 yfinance。"""
+    """Finnhub 的日期优先；没有的用 FMP，再没有的逐个查 yfinance。"""
     result: dict[str, int] = {}
 
     if FMP_API_KEY:
@@ -141,13 +145,16 @@ def _load_earnings_days(today: datetime) -> dict[str, int]:
         except Exception:
             pass
 
+    symbols = [s for s in TICKERS if s not in ETFS]
+    result.update({sym: (d - today.date()).days for sym, d in finnhub.next_earnings(symbols, today.date()).items()})
+
     def lookup(sym: str) -> int | None:
         try:
             return _earnings_days_from_calendar(yf.Ticker(sym).calendar, today)
         except Exception:
             return None
 
-    missing = [s for s in TICKERS if s not in result and s not in ETFS]
+    missing = [s for s in symbols if s not in result]
     with ThreadPoolExecutor(max_workers=8) as pool:
         result.update({sym: days for sym, days in zip(missing, pool.map(lookup, missing)) if days is not None})
     return result
@@ -701,6 +708,7 @@ def _process_row(
         "ivRank": iv_rank,
         "bidAskSpread": bid_ask_spread,
         "bidAskSpreadPct": bid_ask_spread_pct,
+        "wideSpread": bid_ask_spread_pct > WIDE_SPREAD_PCT,
         "popTheoretical": (round(100 - greeks["pop"], 1)
                            if strategy in ("sell_call", "buy_put") else greeks["pop"]) if greeks else None,
         "popEmpirical": pop_empirical,
@@ -936,8 +944,8 @@ def scan_options(
         results.sort(key=lambda r: (abs(abs(r["delta"]) - 0.20), r["bidAskSpreadPct"],
                                     -r["netReturnPct"], r["symbol"], r["expirationDate"], r["strike"]))
     else:
-        # 跨财报的 IV 虚高会抬高评分，一律排在不跨财报的后面
-        results.sort(key=lambda x: (x["earningsRisk"], -x["score"]))
+        # 跨财报的 IV 虚高会抬高评分，价差过大的成交时要多付一截，都排在正常合约后面
+        results.sort(key=lambda x: (x["earningsRisk"], x["wideSpread"], -x["score"]))
 
     seen: set[tuple] = set()
     top: list[dict] = []
@@ -952,5 +960,6 @@ def scan_options(
     if not simple:
         for r in top:
             r["p50"] = calc_p50(r["currentPrice"], r["strike"], r["premium"], r["dte"],
-                                r["impliedVolatility"] / 100, r["strategy"])
+                                r["impliedVolatility"] / 100, r["strategy"],
+                                half_spread=(r["ask"] - r["bid"]) / 2)
     return top

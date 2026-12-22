@@ -267,3 +267,20 @@ def test_warmup_covers_advanced_default_cache(client, monkeypatch):
     route.run_scan(force_refresh=True, **_ADVANCED_DEFAULTS)
     assert client.get("/api/scan?strategies=sell_put&dte_min=7&dte_max=60&min_iv_rank=0").json()["cached"] is True
     scan.assert_called_once()
+
+
+@pytest.mark.parametrize("minutes,rescans", [(29, 0), (31, 1)])
+def test_results_older_than_30_minutes_are_rescanned(client, monkeypatch, minutes, rescans):
+    from datetime import timedelta
+    scan = Mock(return_value=[{"symbol": "SPY"}])
+    monkeypatch.setattr(route, "scan_options", scan)
+    client.get("/api/scan")
+    settle()
+    entry = next(iter(cache._store.values()))
+    entry["ts"] -= timedelta(minutes=minutes)
+    shown = client.get("/api/scan").json()
+    settle()
+    assert shown["data"] == [{"symbol": "SPY"}] and shown["refreshing"] is bool(rescans)
+    assert scan.call_count == 1 + rescans
+    age = datetime.now().astimezone() - datetime.fromisoformat(shown["updatedAt"])
+    assert age.total_seconds() == pytest.approx(minutes * 60, abs=5)

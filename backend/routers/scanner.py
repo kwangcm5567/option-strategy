@@ -177,11 +177,11 @@ def run_scan(
             "profile": profile,
             "noTrade": not rows,
             "refreshing": refreshing,
-            "updatedAt": updated_at.isoformat(timespec="seconds"),
+            "updatedAt": updated_at.astimezone().isoformat(timespec="seconds"),
         }
 
     def _fresh(entry) -> bool:
-        ttl = 300 if profile == "simple" or _is_stale(entry["data"]) else 3600
+        ttl = 300 if profile == "simple" or _is_stale(entry["data"]) else 1800
         return (datetime.now() - entry["ts"]).total_seconds() <= ttl
 
     entry = cache_svc.peek(key)
