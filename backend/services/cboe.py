@@ -154,7 +154,8 @@ def fetch_history(symbol: str, lookback: int = 260) -> pd.DataFrame:
     now = time.time()
     with _cache_lock:
         hit = _hist_cache.get(symbol)
-        if hit and now - hit[0] < _HIST_CACHE_TTL:
+        # 失败（空表）只缓存 2 分钟，避免一次网络抖动让该标的缺数据 6 小时
+        if hit and now - hit[0] < (_CACHE_TTL if hit[1].empty else _HIST_CACHE_TTL):
             return hit[1]
 
     df = _build_history(symbol, lookback)

@@ -12,8 +12,7 @@ import SimpleScanner from './SimpleScanner';
 
 // ── 首次扫描专用 Loading（仅在没有任何数据时显示）────────────────────────────
 const SCAN_STEPS = [
-  '正在连接 Yahoo Finance 数据源…',
-  '正在获取 SPY / QQQ / IWM ETF 期权链…',
+  '正在连接期权数据源…',
   '正在获取 AAPL / MSFT / NVDA / AMZN 期权链…',
   '正在获取 TSLA / META / GOOGL / COIN 期权链…',
   '正在获取 MSTR / SMCI / AMD / NVDA 期权链…',
@@ -105,19 +104,19 @@ function buildEndpoint(strategies, dteMin, dteMax, ivRank, relaxed) {
 const LS_ACCOUNT_KEY = 'alpha_account_size';
 
 export default function ScannerTab() {
-  const [advanced, setAdvanced] = useState(false);
+  const [etfOnly, setEtfOnly] = useState(false);
   return (
     <>
       <div className="scanner-mode-switch" aria-label="扫描模式">
-        <button aria-pressed={!advanced} onClick={() => setAdvanced(false)}>简单模式 · 现金担保 Put</button>
-        <button aria-pressed={advanced} onClick={() => setAdvanced(true)}>高级扫描</button>
+        <button aria-pressed={!etfOnly} onClick={() => setEtfOnly(false)}>全市场扫描</button>
+        <button aria-pressed={etfOnly} onClick={() => setEtfOnly(true)}>简单模式 · ETF 现金担保 Put</button>
       </div>
-      {advanced ? <AdvancedScanner /> : <SimpleScanner />}
+      {etfOnly ? <SimpleScanner /> : <MarketScanner />}
     </>
   );
 }
 
-function AdvancedScanner() {
+function MarketScanner() {
   const [selectedStrategies, setSelectedStrategies] = useState(['sell_put']);
   const [dteMin, setDteMin] = useState(7);
   const [dteMax, setDteMax] = useState(60);

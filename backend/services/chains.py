@@ -14,10 +14,18 @@ def prefetch_quotes(symbols: list[str]) -> None:
     tradier.prefetch_quotes(symbols)
 
 
-def fetch(symbol: str, dte_min: int, dte_max: int, max_expirations: int) -> tuple[dict | None, str | None]:
+def fetch_keyed(symbol: str, dte_min: int, dte_max: int, max_expirations: int) -> tuple[dict | None, str | None]:
+    """只查需要 API key 的来源；都没设置或都失败时返回 (None, None)。"""
     for name, source in (("alpaca", alpaca), ("tradier", tradier)):
         data = source.fetch(symbol, dte_min, dte_max, max_expirations)
         if data:
             return data, name
+    return None, None
+
+
+def fetch(symbol: str, dte_min: int, dte_max: int, max_expirations: int) -> tuple[dict | None, str | None]:
+    data, name = fetch_keyed(symbol, dte_min, dte_max, max_expirations)
+    if data:
+        return data, name
     data = cboe.fetch(symbol)
     return (data, "cboe") if data else (None, None)

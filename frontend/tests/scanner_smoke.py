@@ -14,6 +14,18 @@ def main() -> None:
         "bidAskSpreadPct": 4.88, "delta": -.19, "openInterest": 1000,
         "closeTarget": .50, "targetNetProfit": 46.70, "source": "cboe",
     }
+    market_row = {
+        "symbol": "NVDA", "strategy": "sell_put", "strike": 165, "currentPrice": 180, "dte": 32,
+        "expirationDate": "2026-11-21", "premium": 2.4, "bid": 2.4, "ask": 2.5, "score": .72,
+        "distancePct": 8.3, "breakEven": 162.6, "supportLevel": 160, "annualizedReturn": 16.6,
+        "returnPct": 1.45, "maxProfit": 240, "maxLoss": 16260, "capitalRequired": 16500,
+        "delta": -.22, "thetaPerDay": -6.1, "vegaPerPct": 15.2, "impliedVolatility": 42,
+        "histVolatility": 38, "ivRank": 45, "ivHvRatio": 1.1, "bidAskSpread": .1,
+        "bidAskSpreadPct": 4.1, "popTheoretical": 78, "popEmpirical": 82, "p50": 88,
+        "expectedMoveUpper": 202, "expectedMoveLower": 158, "expectedMovePct": 12.2,
+        "volume": 900, "openInterest": 4000, "liquidityScore": 8, "earningsRisk": False,
+        "dividendRisk": False, "gapRiskCount": 1, "stdDistance": 1.1, "roc": 16.6, "source": "alpaca",
+    }
     requests = []
     failures = []
     state = {"fail": False}
@@ -30,7 +42,7 @@ def main() -> None:
             return
         simple = params.get("profile") == ["simple"]
         affordable = float(params.get("max_capital", ["0"])[0]) in (0, 10000)
-        rows = [candidate] if simple and affordable else []
+        rows = ([candidate] if affordable else []) if simple else [market_row]
         route.fulfill(json={"data": rows, "cached": False, "profile": "simple" if simple else "advanced",
                             "relaxed": False, "noTrade": not rows})
 
@@ -41,6 +53,12 @@ def main() -> None:
         page.route("**/api/**", respond)
         page.goto("http://127.0.0.1:5173")
         page.wait_for_load_state("networkidle")
+        expect(page.get_by_text("找到 1 个符合条件的期权", exact=False)).to_be_visible()
+        expect(page.locator(".dashboard-grid")).to_contain_text("NVDA")
+        assert requests and all("profile" not in r for r in requests), requests
+        expect(page.locator(".simple-scanner")).to_have_count(0)
+
+        page.get_by_role("button", name="简单模式 · ETF 现金担保 Put", exact=True).click()
         expect(page.get_by_role("heading", name="先看现金，再看权利金。")).to_be_visible()
         expect(page.locator(".simple-candidate")).to_have_count(1)
         expect(page.locator(".simple-credit strong")).to_have_text("$96.70")
@@ -69,9 +87,9 @@ def main() -> None:
         expect(page.locator(".simple-candidate")).to_have_count(1)
         assert requests[-1]["force_refresh"] == ["true"]
 
-        page.get_by_role("button", name="高级扫描", exact=True).click()
-        expect(page.get_by_role("heading", name="暂无符合条件的期权")).to_be_visible()
-        page.get_by_role("button", name="简单模式 · 现金担保 Put", exact=True).click()
+        page.get_by_role("button", name="全市场扫描", exact=True).click()
+        expect(page.locator(".dashboard-grid")).to_contain_text("NVDA")
+        page.get_by_role("button", name="简单模式 · ETF 现金担保 Put", exact=True).click()
         expect(page.locator(".simple-candidate")).to_have_count(1)
         page.set_viewport_size({"width": 390, "height": 844})
         page.screenshot(path="/tmp/option-strategy-mobile.png", full_page=True)

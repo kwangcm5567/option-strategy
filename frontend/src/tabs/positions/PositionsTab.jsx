@@ -480,7 +480,7 @@ function PositionCard({ pos, pnl, earningsDate, onDelete, onClose }) {
 
       <div style={{ marginTop: '0.7rem', fontSize: '0.75rem', color: pnl?.error ? '#fca5a5' : 'var(--text-secondary)', lineHeight: 1.7 }}>
         {pnl?.error || (!pnl ? '等待行情更新；尚无可用估值。' : <>
-          数据源：{pnl.source === 'cboe' ? 'CBOE 延迟行情' : 'Yahoo Finance（报价时间未知）'} ·
+          数据源：{{ cboe: 'CBOE 延迟行情', alpaca: 'Alpaca（报价时间未知）', tradier: 'Tradier 延迟行情' }[pnl.source] || 'Yahoo Finance（报价时间未知）'} ·
           合约 Bid ${pnl.bid?.toFixed(2)} / Ask ${pnl.ask?.toFixed(2)} ·
           行情时间：{pnl.quoteAsOf || '来源未提供'}（来源原始时间戳，未标时区则不推定）
           <br />卖方按 Ask 买回、买方按 Bid 卖出估算盈亏，未扣费用。刷新成功不代表报价实时；休市时可能是最近收盘数据。

@@ -115,16 +115,17 @@ def test_iron_condor_combines_wings():
     ic = _iron_condor(bp, bc, spot=100, exp="2099-01-01", dte=30)
     assert ic["netCredit"] == round(bp["netCredit"] + bc["netCredit"], 2)
     assert ic["maxProfit"] == round(ic["netCredit"] * 100, 2)
-    assert ic["maxLoss"] == max(bp["maxLoss"], bc["maxLoss"])
-    assert ic["lowerBreakEven"] == bp["breakEven"]
-    assert ic["upperBreakEven"] == bc["breakEven"]
+    # 两侧共收 1.9：最大亏损 = 宽度 5 − 1.9；平衡点从两个卖出腿各外移 1.9
+    assert ic["maxLoss"] == 310.0
+    assert ic["lowerBreakEven"] == 93.1
+    assert ic["upperBreakEven"] == 106.9
     assert len(ic["legs"]) == 4
 
 
 def test_straddle_breakevens():
     calls = _chain_df([{"strike": 100, "mid": 3.0, "impliedVolatility": 0.30}])
     puts = _chain_df([{"strike": 100, "mid": 2.5, "impliedVolatility": 0.30}])
-    s = _straddle_strangle(calls, puts, spot=100, exp="2099-01-01", dte=30, wide=False)
+    s = _straddle_strangle(calls, puts, spot=100, exp="2099-01-01", dte=30, wide=False, realized_vol=0.30)
     assert s is not None
     assert s["netDebit"] == 5.5
     assert s["lowerBreakEven"] == 94.5

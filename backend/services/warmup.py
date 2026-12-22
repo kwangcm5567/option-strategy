@@ -23,7 +23,7 @@ _lock = threading.Lock()
 
 def _warm_once():
     from routers.scanner import run_scan
-    for params in (_DEFAULTS, _ADVANCED_DEFAULTS):
+    for params in (_ADVANCED_DEFAULTS, _DEFAULTS):   # 主页是全市场扫描，先预热
         t = time.time()
         run_scan(force_refresh=True, **params)
         logger.info("[warmup] %s 默认扫描预热完成，耗时 %.1fs", params["profile"], time.time() - t)
