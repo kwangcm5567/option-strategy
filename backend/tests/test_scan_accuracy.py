@@ -1,5 +1,7 @@
 """用独立方法（模拟、逐步递推、标准库正态分布）核对扫描结果里的数字和排序。无网络依赖。"""
 import math
+import threading
+import time
 from datetime import date, datetime, timedelta
 from statistics import NormalDist
 from unittest.mock import Mock
@@ -9,7 +11,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from services import chains, greeks, history, scanner, spreads
+from services import chains, finnhub, greeks, history, scanner, spreads
 
 N = NormalDist().cdf
 R = 0.05
@@ -131,12 +133,15 @@ def test_profit_probability_matches_simulated_expiry_pnl(strategy, strike):
     assert row["popProfit"] == pytest.approx((pnl > 0).mean() * 100, abs=0.5)
 
 
+@pytest.mark.parametrize("spread_pct", [0, 10, 53, 120])
 @pytest.mark.parametrize("strategy,strike,dte,iv", [
     ("sell_put", 92, 35, 0.30), ("sell_call", 108, 35, 0.30), ("sell_put", 96, 9, 0.25), ("sell_put", 80, 58, 0.55),
 ])
-def test_p50_matches_simulated_early_exit(strategy, strike, dte, iv):
+def test_p50_matches_simulated_early_exit(strategy, strike, dte, iv, spread_pct):
     kind = strategy.split("_")[1]
-    credit = float(price(strike, dte, iv, kind)[0])
+    mid = float(price(strike, dte, iv, kind)[0])
+    half = mid * spread_pct / (200 + spread_pct)
+    credit = mid - half
     days = round(dte * 252 / 365)
     dt = dte / 365 / days
     z = np.random.default_rng(11).standard_normal((20_000, days))
@@ -147,11 +152,11 @@ def test_p50_matches_simulated_early_exit(strategy, strike, dte, iv):
         left = dte * (days - 1 - day) / days
         if left > 0:
             grid = np.linspace(spot.min(), spot.max(), 800)
-            value = np.interp(spot, grid, price(strike, left, iv, kind, grid)[0])
+            value = np.interp(spot, grid, price(strike, left, iv, kind, grid)[0]) + half
         else:
             value = np.maximum(strike - spot, 0) if kind == "put" else np.maximum(spot - strike, 0)
         hit |= value <= credit / 2
-    assert greeks.calc_p50(SPOT, strike, credit, dte, iv, strategy) == pytest.approx(hit.mean() * 100, abs=1.2)
+    assert greeks.calc_p50(SPOT, strike, credit, dte, iv, strategy, half) == pytest.approx(hit.mean() * 100, abs=1.2)
 
 
 def test_buyers_have_no_annualized_return_or_p50():
@@ -233,6 +238,7 @@ def calendar(monkeypatch):
                 raise RuntimeError("no data")
             return {"Earnings Date": [today + timedelta(days=d) for d in days]}
 
+    monkeypatch.delenv("FINNHUB_API_KEY", raising=False)
     monkeypatch.setattr(scanner, "FMP_API_KEY", "")
     monkeypatch.setattr(scanner.yf, "Ticker", Ticker)
     monkeypatch.setattr(scanner, "_earnings_cache", (0.0, {}))
@@ -250,6 +256,65 @@ def test_fmp_earnings_use_the_nearest_upcoming_date(calendar, monkeypatch):
     monkeypatch.setattr(scanner, "FMP_API_KEY", "test")
     monkeypatch.setattr(scanner.requests, "get", lambda *a, **k: Mock(status_code=200, json=lambda: items))
     assert scanner._fetch_earnings_map() == {"AAPL": 0}
+
+
+@pytest.fixture
+def finnhub_api(monkeypatch):
+    """按 {symbol: 距今天数列表 / HTTP 状态码 / 异常} 模拟 Finnhub；记录每次请求。"""
+    today = datetime.now(ZoneInfo("America/New_York")).date()
+    known, calls = {}, []
+
+    def get(url, params, headers, timeout):
+        calls.append((url, params, headers))
+        answer = known.get(params["symbol"], [])
+        if isinstance(answer, Exception):
+            raise answer
+        if isinstance(answer, int):
+            return Mock(status_code=answer)
+        events = [{"symbol": params["symbol"], "date": (today + timedelta(days=d)).isoformat()} for d in answer]
+        return Mock(status_code=200, json=lambda: {"earningsCalendar": events + [{"symbol": "OTHER", "date": today.isoformat()}]})
+    monkeypatch.setenv("FINNHUB_API_KEY", "secret")
+    monkeypatch.setattr(finnhub.requests, "get", get)
+    return known, calls
+
+
+def test_finnhub_dates_win_and_gaps_fall_back(calendar, finnhub_api):
+    known, _ = finnhub_api
+    known.update({"NFLX": [92, 30, -5], "NVDA": [0], "AAPL": [], "MSFT": 429,
+                  "META": finnhub.requests.ConnectionError("down")})
+    calendar.update({"NFLX": [70], "MSFT": [12], "META": [20]})
+    assert scanner._fetch_earnings_map() == {"NFLX": 30, "NVDA": 0, "MSFT": 12, "META": 20}
+
+
+def test_finnhub_key_stays_out_of_urls_and_etfs_are_skipped(calendar, finnhub_api):
+    _, calls = finnhub_api
+    scanner._fetch_earnings_map()
+    assert len(calls) == len([s for s in scanner.TICKERS if s not in scanner.ETFS]) <= 60
+    assert not {c[1]["symbol"] for c in calls} & scanner.ETFS
+    assert all("secret" not in f"{url}{params}" and headers["X-Finnhub-Token"] == "secret" for url, params, headers in calls)
+
+
+def test_no_finnhub_request_without_a_key(monkeypatch):
+    monkeypatch.delenv("FINNHUB_API_KEY", raising=False)
+    monkeypatch.setattr(finnhub.requests, "get", Mock(side_effect=AssertionError("no request")))
+    assert finnhub.next_earnings(["AAPL"], date(2026, 12, 22)) == {}
+
+
+def test_simultaneous_scans_share_one_earnings_lookup(monkeypatch):
+    loads = []
+
+    def load(_):
+        loads.append(1)
+        time.sleep(0.1)
+        return {"AAPL": 5}
+    monkeypatch.setattr(scanner, "_earnings_cache", (0.0, {}))
+    monkeypatch.setattr(scanner, "_load_earnings_days", load)
+    threads = [threading.Thread(target=scanner._fetch_earnings_map) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(loads) == 1
 
 
 def test_failed_refresh_keeps_known_earnings_dates(calendar, monkeypatch):
@@ -271,19 +336,39 @@ def test_missing_earnings_date_is_reported_as_unknown():
     assert scan_row(92, 35, 0.3, "sell_put", symbol="SPY")["earningsKnown"] is True
 
 
-def test_earnings_contracts_rank_last_even_with_a_higher_score(monkeypatch):
+def test_wide_quotes_are_flagged_from_what_the_trader_pays():
+    def flagged(bid: float, ask: float) -> bool:
+        row = {**quote(92, 35, 0.3, "put"), "bid": bid, "ask": ask}
+        return scan_row(92, 35, 0.3, "sell_put", row=pd.Series(row))["wideSpread"]
+    assert flagged(0.15, 0.23) and flagged(0.67, 0.78)
+    assert not flagged(1.00, 1.10) and not flagged(0.0, 0.0)
+
+
+def test_wide_quotes_then_earnings_rank_behind_even_with_higher_scores(monkeypatch):
     safe = scan_row(92, 35, 0.30, "sell_put")
+    wide = {**scan_row(92, 35, 0.36, "sell_put"), "wideSpread": True}
     risky = {**scan_row(92, 35, 0.42, "sell_put"), "earningsRisk": True}
-    chosen = {"AAPL": [risky], "MSFT": [safe], "NVDA": [risky, safe]}
+    chosen = {"AAPL": [risky], "MSFT": [safe], "NVDA": [risky, wide, safe], "META": [wide]}
     monkeypatch.setattr(scanner, "_process_ticker",
                         lambda symbol, *_: [{**r, "symbol": symbol} for r in chosen.get(symbol, [])])
     monkeypatch.setattr(scanner, "_fetch_earnings_map", dict)
     monkeypatch.setattr(scanner, "_fetch_dividend_map", dict)
     top = scanner.scan_options()
-    assert top[-1]["score"] > top[0]["score"]
-    assert [(r["symbol"], r["earningsRisk"]) for r in top][-1] == ("AAPL", True)
-    assert {r["symbol"]: r["earningsRisk"] for r in top[:2]} == {"MSFT": False, "NVDA": False}
+    assert {r["symbol"] for r in top[:2]} == {"MSFT", "NVDA"} and top[0]["score"] == top[1]["score"] == safe["score"]
+    assert [r["symbol"] for r in top[2:]] == ["META", "AAPL"]
+    assert top[0]["score"] < top[2]["score"] < top[3]["score"]
     assert all(r["p50"] > 50 for r in top)
+
+
+def test_scan_p50_pays_the_quoted_spread(monkeypatch):
+    row = scan_row(92, 35, 0.30, "sell_put", row=quote(92, 35, 0.30, "put", half_spread=0.2))
+    monkeypatch.setattr(scanner, "_process_ticker", lambda symbol, *_: [row] if symbol == "AAPL" else [])
+    monkeypatch.setattr(scanner, "_fetch_earnings_map", dict)
+    monkeypatch.setattr(scanner, "_fetch_dividend_map", dict)
+    args = (SPOT, 92, row["premium"], 35, 0.30, "sell_put")
+    shown = scanner.scan_options()[0]["p50"]
+    assert shown == pytest.approx(greeks.calc_p50(*args, half_spread=(row["ask"] - row["bid"]) / 2), abs=0.2)
+    assert shown < greeks.calc_p50(*args) - 3
 
 
 # ═══ 价差 ════════════════════════════════════════════════════════════════════

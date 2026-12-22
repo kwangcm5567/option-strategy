@@ -3,6 +3,7 @@ import Tooltip from '../../components/ui/Tooltip';
 import { API_BASE } from '../../hooks/useApi';
 import { TIPS } from '../../constants/tooltips';
 import { riskLimitedContracts } from './positionSizing';
+import { ivVerdict } from './ivVerdict';
 
 const STRATEGY_CONFIG = {
   sell_put:  { label: '卖出 Put', color: '#10b981', bg: 'rgba(16,185,129,0.1)'  },
@@ -30,6 +31,7 @@ function getRecommendation(option, newsRisk) {
 
   const risks = [];
   const pros = [];
+  const iv = ivVerdict(option.ivRank, option.ivHvRatio);
 
   if (option.dividendRisk)           risks.push(`除息日 ${option.exDivDate} 在持仓窗口内，股价将跳空下行`);
   if (option.gapRiskCount >= 6)      risks.push(`高频跳空（过去1年 ${option.gapRiskCount} 次单日跌幅 >5%）`);
@@ -39,14 +41,12 @@ function getRecommendation(option, newsRisk) {
   if (option.earningsKnown === false) risks.push('财报日期未知，下单前请自行核对');
   if (option.liquidityScore < 4)     risks.push(`流动性极差（${option.liquidityScore}/10），平仓成本极高`);
   else if (option.liquidityScore < 6) risks.push(`流动性偏弱（${option.liquidityScore}/10）`);
-  if (option.bidAskSpreadPct > 15)   risks.push(`买卖价差过宽（${option.bidAskSpreadPct}%）`);
+  if (option.wideSpread)             risks.push(`买卖价差过宽（权利金的 ${option.bidAskSpreadPct}%），成交会多付一截`);
   if (option.distancePct < 3 && isSell) risks.push(`安全边际不足（距行权价仅 ${option.distancePct}%）`);
 
   if (isSell) {
-    if (option.ivRank >= 60)         pros.push(`IV Rank 很高（${option.ivRank}%），卖方时机佳`);
-    else if (option.ivRank >= 40)    pros.push(`IV Rank 适中（${option.ivRank}%）`);
-    if (option.ivHvRatio >= 1.2)     pros.push(`期权溢价高（IV/HV ${option.ivHvRatio}×），卖方有明显优势`);
-    else if (option.ivHvRatio >= 1.05) pros.push(`期权略贵（IV/HV ${option.ivHvRatio}×）`);
+    if (iv === 'rich')               pros.push(`期权偏贵（IV/HV ${option.ivHvRatio}×），对卖方有利`);
+    if (iv === 'cheap')              risks.push(`期权便宜（IV/HV ${option.ivHvRatio}×），卖方收得偏少`);
     if (option.popEmpirical >= 80)   pros.push(`历史胜率强劲（${option.popEmpirical}%）`);
     else if (option.popEmpirical >= 70) pros.push(`历史胜率良好（${option.popEmpirical}%）`);
     if (option.distancePct >= 10)    pros.push(`安全边际充足（距行权价 ${option.distancePct}%）`);
@@ -60,9 +60,8 @@ function getRecommendation(option, newsRisk) {
     if (option.aboveSma50 === !bullish && option.aboveSma200 === !bullish) {
       risks.push(bullish ? '低于 SMA50 & SMA200，逆势买 Call' : '高于 SMA50 & SMA200，逆势买 Put');
     }
-    if (option.ivRank <= 20)                                     pros.push(`IV Rank ${option.ivRank}%，期权极便宜，买方成本极低`);
-    else if (option.ivRank <= 25)                                pros.push(`IV Rank ${option.ivRank}%，期权便宜，买方占优`);
-    if (option.ivHvRatio != null && option.ivHvRatio <= 0.85)   pros.push(`期权折价（IV/HV ${option.ivHvRatio}×），买方统计优势`);
+    if (iv === 'cheap')                                          pros.push(`期权便宜（IV/HV ${option.ivHvRatio}×），对买方有利`);
+    if (iv === 'rich')                                           risks.push(`期权偏贵（IV/HV ${option.ivHvRatio}×），买方成本高`);
     if (option.macdBullish === bullish) {
       pros.push(option.macdAccel === bullish
         ? `MACD ${bullish ? '正' : '负'}向加速，趋势确认`
@@ -107,7 +106,7 @@ function getRecommendation(option, newsRisk) {
   }
   return {
     level: 'neutral',
-    text: `信号中性，${isSell ? `IV Rank ${option.ivRank}%，历史胜率 ${option.popEmpirical ?? '—'}%。` : `距行权价 ${option.distancePct}%。`}建议等待更明确的条件后再操作。`,
+    text: `信号中性，${isSell ? `历史未触及率 ${option.popEmpirical ?? '—'}%。` : `距行权价 ${option.distancePct}%。`}建议等待更明确的条件后再操作。`,
   };
 }
 
@@ -133,35 +132,25 @@ function ScoreCircle({ score }) {
   );
 }
 
-// ─── IV Rank + IV/HV ──────────────────────────────────────────────────────────
-function IVRankBar({ value, ivHvRatio }) {
-  const color = value >= 60 ? '#ef4444' : value >= 30 ? '#f59e0b' : '#10b981';
-  const label = value >= 60 ? '期权偏贵，卖方有利' : value >= 30 ? '期权正常' : '期权便宜，买方有利';
+// ─── IV 贵不贵 ────────────────────────────────────────────────────────────────
+const IV_VERDICT_LABEL = { rich: '偏贵 · 对卖方有利', cheap: '便宜 · 对买方有利', neutral: '适中' };
 
-  let ratioColor = '#f59e0b', ratioLabel = '估值适中';
-  if (ivHvRatio != null) {
-    if      (ivHvRatio >= 1.2)  { ratioColor = '#10b981'; ratioLabel = `${ivHvRatio}× · 明显偏贵↑卖方优势`; }
-    else if (ivHvRatio >= 1.05) { ratioColor = '#10b981'; ratioLabel = `${ivHvRatio}× · 略贵`; }
-    else if (ivHvRatio <= 0.80) { ratioColor = '#8b5cf6'; ratioLabel = `${ivHvRatio}× · 明显偏便宜↑买方优势`; }
-    else if (ivHvRatio <= 0.95) { ratioColor = '#8b5cf6'; ratioLabel = `${ivHvRatio}× · 略便宜`; }
-    else                         { ratioLabel = `${ivHvRatio}× · 估值适中`; }
-  }
+function IVBar({ value, ivHvRatio, isSell }) {
+  const verdict = ivVerdict(value, ivHvRatio);
+  const color = verdict === 'neutral' ? '#94a3b8' : (verdict === 'rich') === isSell ? '#10b981' : '#f59e0b';
+  const row = { display: 'flex', justifyContent: 'space-between', gap: '0.75rem', fontSize: '0.72rem', marginTop: '5px', color: 'var(--text-secondary)' };
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem', marginBottom: '3px', color: 'var(--text-secondary)' }}>
-        <span>IV 对比 HV 百分位</span>
-        <span style={{ color }}>{value}% · {label}</span>
+      <div style={{ ...row, fontSize: '0.75rem', margin: '0 0 3px' }}>
+        <span>期权贵不贵</span>
+        <span style={{ color, fontWeight: 700 }}>{IV_VERDICT_LABEL[verdict]}</span>
       </div>
       <div style={{ height: '5px', background: 'rgba(255,255,255,0.1)', borderRadius: '3px', overflow: 'hidden' }}>
         <div style={{ height: '100%', width: `${value}%`, background: color, borderRadius: '3px', transition: 'width 0.8s ease' }} />
       </div>
-      {ivHvRatio != null && (
-        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.72rem', marginTop: '5px', color: 'var(--text-secondary)' }}>
-          <span>平值 IV / 历史波动率</span>
-          <span style={{ color: ratioColor, fontWeight: 600 }}>{ratioLabel}</span>
-        </div>
-      )}
+      <div style={row}><span>IV 对比 HV 百分位</span><span>{value}%</span></div>
+      {ivHvRatio != null && <div style={row}><span>平值 IV / 历史波动率</span><span>{ivHvRatio}×</span></div>}
     </div>
   );
 }
@@ -334,14 +323,6 @@ function InstitutionalMetrics({ option }) {
     else                         { rocColor = '#ef4444'; rocLabel = '偏低'; }
   }
 
-  let ivPremColor = 'var(--text-secondary)', ivPremLabel = '';
-  if (ivPrem != null) {
-    if (ivPrem >= 30)      { ivPremColor = '#10b981'; ivPremLabel = '明显偏贵'; }
-    else if (ivPrem >= 10) { ivPremColor = '#f59e0b'; ivPremLabel = '略偏贵'; }
-    else if (ivPrem >= 0)  { ivPremColor = '#f59e0b'; ivPremLabel = '接近历史波动率'; }
-    else                   { ivPremColor = '#8b5cf6'; ivPremLabel = '偏便宜'; }
-  }
-
   return (
     <div style={{ background: 'rgba(255,255,255,0.03)', borderRadius: '8px', overflow: 'hidden', marginBottom: '0.75rem' }}>
       <div style={{ padding: '0.4rem 0.6rem', background: 'rgba(59,130,246,0.08)', fontSize: '0.72rem', color: '#60a5fa', fontWeight: 600, letterSpacing: '0.05em', borderBottom: '1px solid rgba(59,130,246,0.15)' }}>
@@ -371,8 +352,8 @@ function InstitutionalMetrics({ option }) {
             <Tooltip text={TIPS.ivPremium} width={300}><span>IV溢价 ⓘ</span></Tooltip>
             <span style={{ fontSize: '0.65rem', opacity: 0.7 }}> （平值 IV 对比历史波动）</span>
           </span>
-          <span style={{ fontSize: '0.82rem', fontWeight: 700, color: ivPremColor }}>
-            {ivPrem > 0 ? '+' : ''}{ivPrem.toFixed(1)}%{ivPremLabel && ` · ${ivPremLabel}`}
+          <span style={{ fontSize: '0.82rem', fontWeight: 700 }}>
+            {ivPrem > 0 ? '+' : ''}{ivPrem.toFixed(1)}%
           </span>
         </div>
       )}
@@ -386,7 +367,7 @@ function calcEntryScore(option, newsRisk) {
   const rsiScore   = (rsi >= 45 && rsi <= 65) ? 100 : (rsi >= 35 && rsi <= 70) ? 60 : (rsi > 70) ? 20 : 10;
   const macdScore  = (option.macdBullish && option.macdAccel) ? 100 : option.macdBullish ? 70 : 30;
   const trendScore = (option.aboveSma50 && option.aboveSma200) ? 100 : option.aboveSma50 ? 65 : 20;
-  const ivScore    = Math.max(0, 100 - (option.ivRank ?? 50) * 2);
+  const ivScore    = { cheap: 100, neutral: 50, rich: 10 }[ivVerdict(option.ivRank, option.ivHvRatio)];
   const newsScore  = newsRisk?.overallSentiment === '看涨' ? 100
     : newsRisk?.overallSentiment === '中性' ? 60 : 20;
   return Math.round(rsiScore * 0.20 + macdScore * 0.20 + trendScore * 0.20 + ivScore * 0.25 + newsScore * 0.15);
@@ -414,13 +395,13 @@ function BuyCallTimingPanel({ option, newsRisk }) {
   const rsiScore   = (rsi >= 45 && rsi <= 65) ? 100 : (rsi >= 35 && rsi <= 70) ? 60 : (rsi > 70) ? 20 : 10;
   const macdScore  = (option.macdBullish && option.macdAccel) ? 100 : option.macdBullish ? 70 : 30;
   const trendScore = (option.aboveSma50 && option.aboveSma200) ? 100 : option.aboveSma50 ? 65 : 20;
-  const ivScore    = Math.max(0, 100 - (option.ivRank ?? 50) * 2);
+  const ivScore    = { cheap: 100, neutral: 50, rich: 10 }[ivVerdict(option.ivRank, option.ivHvRatio)];
   const newsScore  = newsRisk?.overallSentiment === '看涨' ? 100 : newsRisk?.overallSentiment === '中性' ? 60 : 20;
 
   const rsiDetail   = rsi > 70 ? `RSI ${rsi} · 超买区，追高风险` : rsi >= 45 ? `RSI ${rsi} · 动量健康（45-65甜点）` : `RSI ${rsi} · 动量偏弱`;
   const macdDetail  = (option.macdBullish && option.macdAccel) ? 'MACD 正向加速 · 趋势确认强' : option.macdBullish ? 'MACD 正向 · 上行动能' : 'MACD 负向 · 动能不足';
   const trendDetail = (option.aboveSma50 && option.aboveSma200) ? '高于SMA50 & SMA200 · 多头格局' : option.aboveSma50 ? '高于SMA50 · 未确认长期趋势' : '低于SMA50 · 趋势不明';
-  const ivDetail    = (option.ivRank ?? 50) <= 25 ? `IV Rank ${option.ivRank}% · 期权便宜，买方占优` : `IV Rank ${option.ivRank}% · 期权较贵，成本偏高`;
+  const ivDetail    = IV_VERDICT_LABEL[ivVerdict(option.ivRank, option.ivHvRatio)];
   const newsDetail  = newsRisk ? `${newsRisk.overallSentiment} · ${newsRisk.riskLevel === '高' ? '高风险' : newsRisk.riskLevel === '中' ? '需关注' : '情绪稳定'}` : '加载中…';
 
   const stopLossPx  = option.premium != null ? (option.premium * 0.5).toFixed(2) : '—';
@@ -540,6 +521,12 @@ export default function OptionCard({ option, onClick, onQuickAdd, accountSize = 
         </div>
       )}
 
+      {option.wideSpread && (
+        <div style={{ background: 'rgba(239,68,68,0.12)', color: '#fca5a5', padding: '0.45rem 0.7rem', borderRadius: '8px', fontSize: '0.75rem', fontWeight: 700, marginBottom: '0.4rem', border: '1px solid rgba(239,68,68,0.3)', borderLeft: '4px solid #ef4444' }}>
+          ↔️ 买卖价差过大（权利金的 {option.bidAskSpreadPct}%）· 下单前看券商实际报价，用限价单
+        </div>
+      )}
+
       {/* ── 风险警告：除息 ── */}
       {option.dividendRisk && (
         <div style={{ background: 'rgba(245,158,11,0.12)', color: '#fcd34d', padding: '0.45rem 0.7rem', borderRadius: '8px', fontSize: '0.75rem', fontWeight: 700, display: 'flex', flexDirection: 'column', gap: '0.15rem', marginBottom: '0.4rem', border: '1px solid rgba(245,158,11,0.35)', borderLeft: '4px solid #f59e0b' }}>
@@ -570,8 +557,8 @@ export default function OptionCard({ option, onClick, onQuickAdd, accountSize = 
 
       {/* ── IV Rank + IV/HV ── */}
       <div style={{ marginBottom: '0.75rem' }}>
-        <Tooltip text={TIPS.ivRank} width={280}>
-          <IVRankBar value={option.ivRank} ivHvRatio={option.ivHvRatio} />
+        <Tooltip text={TIPS.ivVerdict} width={280}>
+          <IVBar value={option.ivRank} ivHvRatio={option.ivHvRatio} isSell={isSell} />
         </Tooltip>
       </div>
 
@@ -614,7 +601,7 @@ export default function OptionCard({ option, onClick, onQuickAdd, accountSize = 
           label="买卖价差"
           value={option.bidAskSpread != null ? `$${option.bidAskSpread.toFixed(2)} (${option.bidAskSpreadPct}%)` : 'N/A'}
           tip={TIPS.bidAskSpread}
-          valueColor={option.bidAskSpreadPct > 10 ? '#f59e0b' : 'var(--text-primary)'}
+          valueColor={option.wideSpread ? '#ef4444' : 'var(--text-primary)'}
         />
         {option.capitalRequired != null && (
           <MetricRow label="每张合约占用资金" value={`$${option.capitalRequired.toLocaleString()}`} valueColor="var(--text-secondary)" />
