@@ -216,7 +216,7 @@ export default function StrategyTab() {
                   <GreeksRow label="距离行权价" value={`${selected.distancePct?.toFixed(1)}%`} tip={TIPS.distancePct} color={(selected.distancePct || 0) >= 5 ? '#10b981' : '#f59e0b'} />
                   <GreeksRow label="盈亏平衡点" value={`$${selected.breakEven?.toFixed(2)}`} tip={TIPS.breakEven} />
                   <GreeksRow label="预期波动范围" value={`$${selected.expectedMoveLower} ~ $${selected.expectedMoveUpper} (±${selected.expectedMovePct}%)`} tip={TIPS.expectedMove} />
-                  <GreeksRow label="理论获利概率" value={selected.popTheoretical != null ? `${selected.popTheoretical}%` : 'N/A'} tip={TIPS.popTheoretical} color={(selected.popTheoretical || 0) >= 70 ? '#10b981' : '#f59e0b'} />
+                  <GreeksRow label="模型到期价位概率" value={selected.popTheoretical != null ? `${selected.popTheoretical}%` : 'N/A'} tip={TIPS.popTheoretical} color={(selected.popTheoretical || 0) >= 70 ? '#10b981' : '#f59e0b'} />
                 </div>
               </div>
               <div style={{ marginTop: '1.25rem' }}>

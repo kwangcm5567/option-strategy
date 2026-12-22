@@ -91,8 +91,8 @@ def test_vertical_delta_points_the_right_way(build, strategy, direction):
 
 
 def test_iron_condor_with_unequal_wings_uses_the_wider_one():
-    def row(k: float, mid: float) -> pd.Series:
-        return pd.Series({"strike": k, "mid": mid, "impliedVolatility": 0.3})
+    def row(k: float, price: float) -> pd.Series:
+        return pd.Series({"strike": k, "bid": price, "ask": price, "impliedVolatility": 0.3})
     bp = spreads._vertical(row(95, 2.0), row(90, 1.0), 100, 30, "bull_put", "2099-01-01")
     bc = spreads._vertical(row(105, 1.8), row(115, 0.6), 100, 30, "bear_call", "2099-01-01")
     ic = spreads._iron_condor(bp, bc, 100, "2099-01-01", 30)
@@ -101,11 +101,12 @@ def test_iron_condor_with_unequal_wings_uses_the_wider_one():
 
 
 @pytest.mark.parametrize("strategy", ["long_straddle", "long_strangle"])
-def test_move_edge_is_zero_when_implied_equals_realized(build, strategy):
+def test_move_edge_is_only_the_half_spread_when_implied_equals_realized(build, strategy):
     fair = build(strategy, realized=0.30, base_iv=0.30, skew=0.0)[0]
     cheap = build(strategy, realized=0.45, base_iv=0.30, skew=0.0)[0]
     rich = build(strategy, realized=0.20, base_iv=0.30, skew=0.0)[0]
-    assert fair["moveEdge"] == pytest.approx(0, abs=0.5)
+    # 两条腿都按 Ask 买，每腿比公允价多付 0.02
+    assert fair["moveEdge"] == pytest.approx(-0.04 / fair["netDebit"] * 100, abs=0.2)
     assert cheap["moveEdge"] > 20 and rich["moveEdge"] < -20
     assert cheap["score"] > fair["score"] > rich["score"]
 

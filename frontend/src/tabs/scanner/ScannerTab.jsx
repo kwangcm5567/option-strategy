@@ -8,6 +8,7 @@ import OptionCard from './OptionCard';
 import DetailModal from './DetailModal';
 import QuickAddModal from './QuickAddModal';
 import { TIPS } from '../../constants/tooltips';
+import { SOURCE_LABELS } from '../../constants/dataSources';
 import SimpleScanner from './SimpleScanner';
 import { generateReport } from './generateReport';
 
@@ -359,18 +360,18 @@ function MarketScanner() {
           const hasSell = selectedStrategies.some(s => s.startsWith('sell_'));
           const hasBuy  = selectedStrategies.includes('buy_call') || selectedStrategies.includes('buy_put');
           const sellStds = [
-            { label: 'σ-距离 ≥ 1.0σ', desc: '行权价须超出预期波动幅度，甜点在 1.2σ（约 Delta 0.20）', color: '#10b981' },
-            { label: '|Δ| 0.10 – 0.40', desc: 'Delta 甜点区间，兼顾安全边际与权利金回报', color: '#60a5fa' },
-            { label: '历史胜率 ≥ 70%', desc: '1年回测安全窗口 ≥ 70%，机构级确定性门槛', color: '#f59e0b' },
+            { label: 'σ-距离 ≥ 1.0σ', desc: '行权价须在到期预期波动幅度之外；模型估计到期越过它的概率约 16% 或更低', color: '#10b981' },
+            { label: '|Δ| 0.10 – 0.40', desc: '与 1.0σ 同时生效时，卖 Put 实际只会选出 |Δ| 约 0.10–0.14 的保守合约', color: '#60a5fa' },
+            { label: '卖 Put 历史未触及率 ≥ 70%', desc: '过去 1 年同样天数、同样跌幅距离，股价没有碰到行权价的比例；不是盈利回测', color: '#f59e0b' },
             { label: 'ROC ≤ 40%', desc: '年化资本回报率上限，过高意味着隐含风险过大', color: '#a78bfa' },
-            { label: '年化回报 8–80%', desc: '筛除无意义低回报与极端高风险期权', color: '#fb7185' },
+            { label: '年化回报 8–80%', desc: '卖 Call 下限为 3%；筛除过低回报与极端高风险期权', color: '#fb7185' },
           ];
           const buyStds = [
-            { label: 'IV Rank ≤ 25%', desc: '期权便宜时买入，不为 IV 溢价买单（买方核心时机）', color: '#8b5cf6' },
-            { label: 'RSI 45–65', desc: '动量健康区间，避免超买（>70）追涨；<35 等反转确认', color: '#60a5fa' },
-            { label: 'MACD 正向扩张', desc: '趋势向上确认，避免在动能衰竭时买入', color: '#10b981' },
-            { label: '高于 SMA50 + SMA200', desc: '双均线确认多头格局，降低逆势建仓风险', color: '#f59e0b' },
-            { label: 'Delta 0.35–0.55', desc: '足够方向性敞口，不过度依赖极端波动才获利', color: '#fb7185' },
+            { label: '门槛：|Δ| ≥ 0.30，距离 ≤ 15%', desc: '不达到就不显示；到期天数还须 ≥ 14 天', color: '#fb7185' },
+            { label: '门槛：买 Call 须高于 SMA50', desc: '买 Put 没有均线门槛，但逆势会扣分', color: '#f59e0b' },
+            { label: '评分：趋势与动量 35%', desc: 'RSI、MACD、均线与方向一致得分高：买 Call 看上涨，买 Put 看下跌', color: '#10b981' },
+            { label: '评分：期权便宜 25%', desc: 'IV 百分位越低得分越高，不设硬性上限', color: '#8b5cf6' },
+            { label: '评分：|Δ| 0.35–0.55 占 25%', desc: '其余 15% 看历史触及率与流动性', color: '#60a5fa' },
           ];
           const StdGrid = ({ items, title, titleColor }) => (
             <div>
@@ -388,7 +389,7 @@ function MarketScanner() {
           return (
             <div style={{ marginTop: '0.75rem' }}>
               {hasSell && <StdGrid items={sellStds} title={hasBuy ? '📐 卖出策略标准（Sell Put / Sell Call）' : null} titleColor="#10b981" />}
-              {hasBuy  && <StdGrid items={buyStds}  title={hasSell ? '📈 买入策略标准（Buy Call）' : null}            titleColor="#8b5cf6" />}
+              {hasBuy  && <StdGrid items={buyStds}  title={hasSell ? '📈 买入策略标准（Buy Call / Buy Put）' : null}            titleColor="#8b5cf6" />}
             </div>
           );
         })()}
@@ -438,7 +439,7 @@ function MarketScanner() {
       {/* 数据源标注 */}
       {!loading && !error && data?.source && rawOptions.length > 0 && (
         <p style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', marginBottom: '0.5rem' }}>
-          数据源：{{ alpaca: 'Alpaca', tradier: 'Tradier（延迟约15分钟）', cboe: 'CBOE（延迟约15分钟）', yfinance: 'Yahoo Finance' }[data.source] || data.source}
+          数据源：{SOURCE_LABELS[data.source] || data.source}
         </p>
       )}
 
@@ -497,7 +498,7 @@ function MarketScanner() {
                   )}
                   {selectedStrategies.some(s => s.startsWith('buy_')) && (
                     <li style={{ color: '#a78bfa', fontSize: '0.85rem' }}>
-                      ℹ 买入策略（buy_call / buy_put）要求 HV &gt; IV 且波动率边际，满足条件的标的较少
+                      ℹ 买入策略要求 |Δ| ≥ 0.30、距离 ≤ 15%、到期 ≥ 14 天；买 Call 还要求股价高于 50 日均线
                     </li>
                   )}
                   <li style={{ color: 'var(--text-secondary)', fontSize: '0.82rem' }}>
@@ -512,7 +513,7 @@ function MarketScanner() {
             {displayOptions.length > 0 && (
               <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', marginBottom: '1rem', flexWrap: 'wrap' }}>
                 <p style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', margin: 0 }}>
-                  找到 {displayOptions.length} 个符合条件的期权，按综合评分排列
+                  找到 {displayOptions.length} 个符合条件的期权，按综合评分排列；到期前有财报的排在最后
                 </p>
                 {hiddenEarningsCount > 0 && (
                   <span style={{ fontSize: '0.75rem', color: '#fca5a5', background: 'rgba(239,68,68,0.1)', border: '1px solid rgba(239,68,68,0.25)', padding: '0.15rem 0.5rem', borderRadius: '999px' }}>

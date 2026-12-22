@@ -64,19 +64,18 @@ def _chain_df(rows: list[dict]) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def test_clean_filters_and_adds_mid():
+def test_clean_drops_unquoted_and_invalid_rows():
     df = _chain_df([
         {"strike": 100, "bid": 1.0, "ask": 1.2, "impliedVolatility": 0.3},
         {"strike": 95, "bid": 0.0, "ask": 1.0, "impliedVolatility": 0.3},   # bid=0 剔除
         {"strike": 90, "bid": 0.5, "ask": 0.7, "impliedVolatility": 0.001},  # IV 过低剔除
     ])
     d = _clean(df)
-    assert len(d) == 1
-    assert d.iloc[0]["mid"] == 1.1
+    assert list(d["strike"]) == [100]
 
 
-def _leg_row(strike: float, mid: float, iv: float = 0.30) -> pd.Series:
-    return pd.Series({"strike": strike, "mid": mid, "impliedVolatility": iv})
+def _leg_row(strike: float, price: float, iv: float = 0.30) -> pd.Series:
+    return pd.Series({"strike": strike, "bid": price, "ask": price, "impliedVolatility": iv})
 
 
 def test_vertical_bull_put_credit_math():
@@ -123,8 +122,8 @@ def test_iron_condor_combines_wings():
 
 
 def test_straddle_breakevens():
-    calls = _chain_df([{"strike": 100, "mid": 3.0, "impliedVolatility": 0.30}])
-    puts = _chain_df([{"strike": 100, "mid": 2.5, "impliedVolatility": 0.30}])
+    calls = _chain_df([{"strike": 100, "bid": 2.9, "ask": 3.0, "impliedVolatility": 0.30}])
+    puts = _chain_df([{"strike": 100, "bid": 2.4, "ask": 2.5, "impliedVolatility": 0.30}])
     s = _straddle_strangle(calls, puts, spot=100, exp="2099-01-01", dte=30, wide=False, realized_vol=0.30)
     assert s is not None
     assert s["netDebit"] == 5.5
