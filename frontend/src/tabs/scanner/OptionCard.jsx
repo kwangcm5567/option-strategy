@@ -36,6 +36,7 @@ function getRecommendation(option, newsRisk) {
   else if (option.gapRiskCount >= 3) risks.push(`中频跳空（${option.gapRiskCount} 次/年）`);
   if (newsRisk?.riskLevel === '高')  risks.push(`新闻情绪高风险${newsRisk.topRiskKeywords?.length ? `（${newsRisk.topRiskKeywords.slice(0,2).join('、')}）` : ''}`);
   else if (newsRisk?.riskLevel === '中') risks.push('新闻情绪偏负面');
+  if (option.earningsKnown === false) risks.push('财报日期未知，下单前请自行核对');
   if (option.liquidityScore < 4)     risks.push(`流动性极差（${option.liquidityScore}/10），平仓成本极高`);
   else if (option.liquidityScore < 6) risks.push(`流动性偏弱（${option.liquidityScore}/10）`);
   if (option.bidAskSpreadPct > 15)   risks.push(`买卖价差过宽（${option.bidAskSpreadPct}%）`);
@@ -53,16 +54,28 @@ function getRecommendation(option, newsRisk) {
     if (option.p50 >= 85)            pros.push(`P50 很高（${option.p50}%），适合 50% 止盈策略`);
     if (option.liquidityScore >= 7)  pros.push('流动性良好，可灵活平仓');
   } else {
-    if (option.rsi != null && option.rsi > 70)                  risks.push(`RSI ${option.rsi} 超买（>70），追高风险大`);
+    const bullish = option.strategy === 'buy_call';
+    const momentum = option.rsi == null ? null : bullish ? option.rsi : 100 - option.rsi;
+    if (momentum > 70) risks.push(bullish ? `RSI ${option.rsi} 超买（>70），追高风险大` : `RSI ${option.rsi} 超卖（<30），追跌风险大`);
+    if (option.aboveSma50 === !bullish && option.aboveSma200 === !bullish) {
+      risks.push(bullish ? '低于 SMA50 & SMA200，逆势买 Call' : '高于 SMA50 & SMA200，逆势买 Put');
+    }
     if (option.ivRank <= 20)                                     pros.push(`IV Rank ${option.ivRank}%，期权极便宜，买方成本极低`);
     else if (option.ivRank <= 25)                                pros.push(`IV Rank ${option.ivRank}%，期权便宜，买方占优`);
     if (option.ivHvRatio != null && option.ivHvRatio <= 0.85)   pros.push(`期权折价（IV/HV ${option.ivHvRatio}×），买方统计优势`);
-    if (option.macdBullish && option.macdAccel)                  pros.push('MACD 正向加速，趋势确认');
-    else if (option.macdBullish)                                 pros.push('MACD 正向，有上行动能');
-    if (option.aboveSma200 && option.aboveSma50)                 pros.push('高于 SMA50 & SMA200，多头格局确认');
-    else if (option.aboveSma50)                                  pros.push('价格在 50 日均线上方，短期趋势向上');
-    if (option.rsi != null && option.rsi >= 45 && option.rsi <= 65) pros.push(`RSI ${option.rsi}，动量健康区间`);
-    if (option.popEmpirical >= 40)                               pros.push(`历史上涨胜率 ${option.popEmpirical}%`);
+    if (option.macdBullish === bullish) {
+      pros.push(option.macdAccel === bullish
+        ? `MACD ${bullish ? '正' : '负'}向加速，趋势确认`
+        : `MACD ${bullish ? '正向，有上行' : '负向，有下行'}动能`);
+    }
+    if (option.aboveSma50 === bullish) {
+      const place = bullish ? '高于' : '低于';
+      pros.push(option.aboveSma200 === bullish
+        ? `${place} SMA50 & SMA200，${bullish ? '多头' : '空头'}格局确认`
+        : `价格${place} 50 日均线，短期趋势向${bullish ? '上' : '下'}`);
+    }
+    if (momentum >= 45 && momentum <= 65)                        pros.push(`RSI ${option.rsi}，动量健康区间`);
+    if (option.popEmpirical >= 40)                               pros.push(`历史同距离触及率 ${option.popEmpirical}%`);
     if (option.distancePct <= 5)                                 pros.push(`接近 ATM（距 ${option.distancePct}%），Delta 较高`);
   }
 
@@ -137,7 +150,7 @@ function IVRankBar({ value, ivHvRatio }) {
   return (
     <div>
       <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem', marginBottom: '3px', color: 'var(--text-secondary)' }}>
-        <span>IV 百分位</span>
+        <span>IV 对比 HV 百分位</span>
         <span style={{ color }}>{value}% · {label}</span>
       </div>
       <div style={{ height: '5px', background: 'rgba(255,255,255,0.1)', borderRadius: '3px', overflow: 'hidden' }}>
@@ -145,7 +158,7 @@ function IVRankBar({ value, ivHvRatio }) {
       </div>
       {ivHvRatio != null && (
         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.72rem', marginTop: '5px', color: 'var(--text-secondary)' }}>
-          <span>IV / 历史波动率</span>
+          <span>平值 IV / 历史波动率</span>
           <span style={{ color: ratioColor, fontWeight: 600 }}>{ratioLabel}</span>
         </div>
       )}
@@ -171,9 +184,20 @@ function LiquidityBar({ score }) {
 }
 
 // ─── PoP 双显示 ───────────────────────────────────────────────────────────────
-function PoPBar({ theoretical, empirical, sampleSize, independentSampleSize }) {
+function PoPBar({ profit, theoretical, empirical, sampleSize, independentSampleSize }) {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+      {profit != null && (
+        <div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.74rem', marginBottom: '3px', color: 'var(--text-secondary)' }}>
+            <Tooltip text={TIPS.popProfit}><span>到期盈利概率（模型）</span></Tooltip>
+            <span style={{ color: profit >= 50 ? '#10b981' : '#f59e0b', fontWeight: 700 }}>{profit}%</span>
+          </div>
+          <div style={{ height: '4px', background: 'rgba(255,255,255,0.1)', borderRadius: '2px', overflow: 'hidden' }}>
+            <div style={{ height: '100%', width: `${profit}%`, background: profit >= 50 ? '#10b981' : '#f59e0b', borderRadius: '2px' }} />
+          </div>
+        </div>
+      )}
       {theoretical != null && (
         <div>
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.74rem', marginBottom: '3px', color: 'var(--text-secondary)' }}>
@@ -207,7 +231,7 @@ function PoPBar({ theoretical, empirical, sampleSize, independentSampleSize }) {
           )}
         </div>
       )}
-      <p style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>价位概率与历史触及比例口径不同，均不是扣除成本后的交易胜率。</p>
+      <p style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>盈利概率以盈亏平衡点计算，未扣手续费；价位概率与历史触及比例以行权价计算，口径不同，不能互相比较。</p>
     </div>
   );
 }
@@ -224,7 +248,7 @@ function KeyLevels({ option }) {
   }
 
   rows.push({ icon: '📍', label: '行权价', price: `$${option.strike.toFixed(2)}`, note: '被行权分界线', color: 'var(--text-primary)' });
-  rows.push({ icon: '⚠️', label: '盈亏平衡点', price: `$${option.breakEven.toFixed(2)}`, note: '低于此价开始亏损', color: '#f59e0b' });
+  rows.push({ icon: '⚠️', label: '盈亏平衡点', price: `$${option.breakEven.toFixed(2)}`, note: `${['sell_put', 'buy_call'].includes(option.strategy) ? '低于' : '高于'}此价开始亏损`, color: '#f59e0b' });
 
   if (option.supportLevel && isPut) {
     const distToSupport = ((option.strike - option.supportLevel) / option.supportLevel * 100).toFixed(1);
@@ -289,7 +313,7 @@ function MetricRow({ label, value, tip, valueColor }) {
 
 // ─── 机构标准评估 ─────────────────────────────────────────────────────────────
 function InstitutionalMetrics({ option }) {
-  const stdDist = option.stdDistance;
+  const stdDist = option.strategy.startsWith('sell_') ? option.stdDistance : null;
   const roc = option.roc;
   const ivPrem = option.ivPremium;
 
@@ -297,9 +321,9 @@ function InstitutionalMetrics({ option }) {
 
   let stdDistColor = '#ef4444', stdDistLabel = '';
   if (stdDist != null) {
-    if (stdDist >= 1.5)      { stdDistColor = '#60a5fa'; stdDistLabel = `${stdDist}σ · 保守（超出甜点区）`; }
-    else if (stdDist >= 1.2) { stdDistColor = '#10b981'; stdDistLabel = `${stdDist}σ · 最优甜点`; }
-    else if (stdDist >= 1.0) { stdDistColor = '#10b981'; stdDistLabel = `${stdDist}σ · 符合机构标准`; }
+    if (stdDist >= 1.5)      { stdDistColor = '#60a5fa'; stdDistLabel = `${stdDist}σ · 保守`; }
+    else if (stdDist >= 1.2) { stdDistColor = '#10b981'; stdDistLabel = `${stdDist}σ · 较保守`; }
+    else if (stdDist >= 1.0) { stdDistColor = '#10b981'; stdDistLabel = `${stdDist}σ · 达到最低标准`; }
     else                     { stdDistColor = '#ef4444'; stdDistLabel = `${stdDist}σ · 低于1.0σ最低标准`; }
   }
 
@@ -312,10 +336,10 @@ function InstitutionalMetrics({ option }) {
 
   let ivPremColor = 'var(--text-secondary)', ivPremLabel = '';
   if (ivPrem != null) {
-    if (ivPrem >= 30)      { ivPremColor = '#10b981'; ivPremLabel = '卖方优势明显'; }
-    else if (ivPrem >= 10) { ivPremColor = '#f59e0b'; ivPremLabel = '轻微优势'; }
+    if (ivPrem >= 30)      { ivPremColor = '#10b981'; ivPremLabel = '明显偏贵'; }
+    else if (ivPrem >= 10) { ivPremColor = '#f59e0b'; ivPremLabel = '略偏贵'; }
     else if (ivPrem >= 0)  { ivPremColor = '#f59e0b'; ivPremLabel = '接近历史波动率'; }
-    else                   { ivPremColor = '#8b5cf6'; ivPremLabel = '买方占优'; }
+    else                   { ivPremColor = '#8b5cf6'; ivPremLabel = '偏便宜'; }
   }
 
   return (
@@ -327,7 +351,7 @@ function InstitutionalMetrics({ option }) {
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.35rem 0.6rem' }}>
           <span style={{ fontSize: '0.73rem', color: 'var(--text-secondary)' }}>
             <Tooltip text={TIPS.stdDistance} width={300}><span>σ-距离 ⓘ</span></Tooltip>
-            <span style={{ fontSize: '0.65rem', opacity: 0.7 }}> （甜点 1.2σ）</span>
+            <span style={{ fontSize: '0.65rem', opacity: 0.7 }}> （最低 1.0σ）</span>
           </span>
           <span style={{ fontSize: '0.82rem', fontWeight: 700, color: stdDistColor }}>{stdDistLabel || `${stdDist}σ`}</span>
         </div>
@@ -345,7 +369,7 @@ function InstitutionalMetrics({ option }) {
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.35rem 0.6rem', borderTop: '1px solid rgba(255,255,255,0.04)' }}>
           <span style={{ fontSize: '0.73rem', color: 'var(--text-secondary)' }}>
             <Tooltip text={TIPS.ivPremium} width={300}><span>IV溢价 ⓘ</span></Tooltip>
-            <span style={{ fontSize: '0.65rem', opacity: 0.7 }}> （正值卖方有利）</span>
+            <span style={{ fontSize: '0.65rem', opacity: 0.7 }}> （平值 IV 对比历史波动）</span>
           </span>
           <span style={{ fontSize: '0.82rem', fontWeight: 700, color: ivPremColor }}>
             {ivPrem > 0 ? '+' : ''}{ivPrem.toFixed(1)}%{ivPremLabel && ` · ${ivPremLabel}`}
@@ -447,6 +471,9 @@ export default function OptionCard({ option, onClick, onQuickAdd, accountSize = 
 
   const cfg    = STRATEGY_CONFIG[option.strategy] || STRATEGY_CONFIG.sell_put;
   const isSell = option.strategy.startsWith('sell_');
+  const strikeOutsideMove = option.strategy.includes('put')
+    ? option.strike < option.expectedMoveLower
+    : option.strike > option.expectedMoveUpper;
   const thetaDisplay = option.thetaPerDay != null
     ? (isSell ? `+$${Math.abs(option.thetaPerDay).toFixed(2)}/天` : `-$${Math.abs(option.thetaPerDay).toFixed(2)}/天`)
     : 'N/A';
@@ -504,6 +531,12 @@ export default function OptionCard({ option, onClick, onQuickAdd, accountSize = 
           <div style={{ fontWeight: 400, fontSize: '0.72rem', color: 'rgba(252,165,165,0.8)' }}>
             财报日 {option.earningsDate} · IV Crush 风险极高，不建议持仓跨过该日期
           </div>
+        </div>
+      )}
+
+      {option.earningsKnown === false && (
+        <div style={{ background: 'rgba(245,158,11,0.12)', color: '#fcd34d', padding: '0.45rem 0.7rem', borderRadius: '8px', fontSize: '0.75rem', fontWeight: 700, marginBottom: '0.4rem', border: '1px solid rgba(245,158,11,0.35)', borderLeft: '4px solid #f59e0b' }}>
+          ❔ 财报日期未知 · 无法判断到期前有没有财报，下单前请自行核对
         </div>
       )}
 
@@ -567,9 +600,11 @@ export default function OptionCard({ option, onClick, onQuickAdd, accountSize = 
 
       {/* ── 详细指标 ── */}
       <div style={{ marginBottom: '0.75rem' }}>
-        <MetricRow label="年化回报率" value={`${option.annualizedReturn.toFixed(1)}%`} tip={TIPS.annualizedReturn} valueColor="#10b981" />
+        {option.annualizedReturn != null && (
+          <MetricRow label="年化回报率" value={`${option.annualizedReturn.toFixed(1)}%`} tip={TIPS.annualizedReturn} valueColor="#10b981" />
+        )}
         {option.p50 != null && (
-          <MetricRow label="P50（50% 止盈概率）" value={`${option.p50}%`} valueColor={option.p50 >= 80 ? '#10b981' : '#f59e0b'} />
+          <MetricRow label="P50（到期前可半价买回的概率）" value={`${option.p50}%`} tip={TIPS.p50} valueColor={option.p50 >= 80 ? '#10b981' : '#f59e0b'} />
         )}
         <MetricRow label="最大获利 / 合约" value={option.maxProfit != null ? `$${option.maxProfit.toFixed(0)}` : '无限'} tip={TIPS.maxProfit} valueColor="#10b981" />
         <MetricRow label="最大亏损 / 合约" value={option.maxLoss != null ? `$${option.maxLoss.toFixed(0)}` : '无限'} tip={TIPS.maxLoss} valueColor="#ef4444" />
@@ -598,10 +633,9 @@ export default function OptionCard({ option, onClick, onQuickAdd, accountSize = 
         </div>
         <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', marginTop: '3px', textAlign: 'center' }}>
           ±{option.expectedMovePct}% · 行权价{' '}
-          {option.expectedMoveLower != null && option.strike < option.expectedMoveLower
-            ? <span style={{ color: '#10b981' }}>在安全区外 ✅</span>
-            : <span style={{ color: '#f59e0b' }}>在波动区间内 ⚠️</span>
-          }
+          <span style={{ color: strikeOutsideMove === isSell ? '#10b981' : '#f59e0b' }}>
+            {strikeOutsideMove ? '在波动区间外' : '在波动区间内'}{isSell && (strikeOutsideMove ? ' ✅' : ' ⚠️')}
+          </span>
         </div>
       </div>
 
@@ -642,6 +676,7 @@ export default function OptionCard({ option, onClick, onQuickAdd, accountSize = 
       {/* ── PoP ── */}
       <div style={{ marginBottom: '0.75rem' }}>
         <PoPBar
+          profit={option.popProfit}
           theoretical={option.popTheoretical}
           empirical={option.popEmpirical}
           sampleSize={option.popEmpiricalSampleSize}

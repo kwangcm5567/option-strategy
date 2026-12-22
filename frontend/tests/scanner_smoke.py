@@ -1,5 +1,6 @@
 """Run against a local Vite server; all API traffic is mocked."""
 import json
+import re
 from urllib.parse import parse_qs, urlparse
 
 from playwright.sync_api import expect, sync_playwright
@@ -25,7 +26,15 @@ def main() -> None:
         "expectedMoveUpper": 202, "expectedMoveLower": 158, "expectedMovePct": 12.2,
         "volume": 900, "openInterest": 4000, "liquidityScore": 8, "earningsRisk": False,
         "dividendRisk": False, "gapRiskCount": 1, "stdDistance": 1.1, "roc": 16.6, "source": "alpaca",
+        "earningsKnown": True, "popProfit": 80.1,
     }
+    unknown_earnings_row = {**market_row, "symbol": "AMD", "earningsKnown": False}
+    # 价外 Call，跌势：行权价在波动区间外，买 Put 应视为顺势
+    call_row = {**market_row, "symbol": "KO", "strategy": "sell_call", "strike": 210}
+    buy_put_row = {**market_row, "symbol": "BA", "strategy": "buy_put", "strike": 175, "distancePct": 2.8,
+                   "annualizedReturn": None, "returnPct": None, "p50": None, "popProfit": 29.5, "rsi": 42,
+                   "macdBullish": False, "macdAccel": False, "aboveSma50": False, "aboveSma200": False}
+    market_rows = [market_row, unknown_earnings_row, call_row, buy_put_row]
     requests = []
     failures = []
     state = {"fail": False}
@@ -42,9 +51,9 @@ def main() -> None:
             return
         simple = params.get("profile") == ["simple"]
         affordable = float(params.get("max_capital", ["0"])[0]) in (0, 10000)
-        rows = ([candidate] if affordable else []) if simple else [market_row]
+        rows = ([candidate] if affordable else []) if simple else market_rows
         route.fulfill(json={"data": rows, "cached": False, "profile": "simple" if simple else "advanced",
-                            "relaxed": False, "noTrade": not rows})
+                            "relaxed": False, "noTrade": not rows, "source": rows[0]["source"] if rows else None})
 
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
@@ -53,10 +62,21 @@ def main() -> None:
         page.route("**/api/**", respond)
         page.goto("http://127.0.0.1:5173")
         page.wait_for_load_state("networkidle")
-        expect(page.get_by_text("找到 1 个符合条件的期权", exact=False)).to_be_visible()
+        expect(page.get_by_text("找到 4 个符合条件的期权", exact=False)).to_be_visible()
         expect(page.locator(".dashboard-grid")).to_contain_text("NVDA")
         assert requests and all("profile" not in r for r in requests), requests
         expect(page.locator(".simple-scanner")).to_have_count(0)
+        expect(page.get_by_text("Alpaca（指示性报价，不是真实成交价，下单前以券商为准）", exact=False)).to_be_visible()
+
+        def card(symbol: str):
+            return page.locator(".option-card").filter(has=page.get_by_text(symbol, exact=True))
+        expect(card("NVDA")).to_contain_text(re.compile(r"到期盈利概率（模型）\W*80\.1%"))
+        expect(card("NVDA")).not_to_contain_text("财报日期未知")
+        expect(card("AMD")).to_contain_text("财报日期未知")
+        expect(card("KO")).to_contain_text("行权价 在波动区间外 ✅")
+        expect(card("KO")).to_contain_text("高于此价开始亏损")
+        expect(card("BA")).not_to_contain_text("年化回报率")
+        expect(card("BA")).to_contain_text("低于 SMA50 & SMA200，空头格局确认")
 
         page.get_by_role("button", name="简单模式 · ETF 现金担保 Put", exact=True).click()
         expect(page.get_by_role("heading", name="先看现金，再看权利金。")).to_be_visible()

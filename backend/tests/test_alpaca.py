@@ -67,8 +67,12 @@ def test_contracts_and_chains_are_cached(api):
     assert len(calls) == n
 
 
-def test_chain_source_prefers_alpaca(api, monkeypatch):
-    monkeypatch.setattr(chains.tradier, "fetch", Mock(side_effect=AssertionError("tradier not needed")))
+def test_alpaca_is_used_only_when_tradier_has_nothing(api, monkeypatch):
+    real = {"current_price": 100.0, "chains": {}}
+    monkeypatch.setattr(chains.tradier, "fetch", Mock(return_value=real))
+    assert chains.fetch("SPY", 7, 60, 4) == (real, "tradier")
+
+    monkeypatch.setattr(chains.tradier, "fetch", Mock(return_value=None))
     data, source = chains.fetch("SPY", 7, 60, 4)
     assert source == "alpaca" and data["chains"]
 

@@ -3,6 +3,7 @@ import { Layers, ChevronDown } from 'lucide-react';
 import { useApi, apiFetch } from '../../hooks/useApi';
 import LoadingSpinner, { ErrorBox } from '../../components/ui/LoadingSpinner';
 import PayoffChart from '../../charts/PayoffChart';
+import { SOURCE_LABELS } from '../../constants/dataSources';
 
 const STRATEGIES = [
   { id: 'bull_put', label: '牛市看跌价差', desc: '看涨/中性 · 信用', kind: 'credit' },
@@ -132,13 +133,19 @@ function SpreadCard({ s }) {
         </div>
       </div>
 
+      {(s.earningsRisk || s.earningsKnown === false) && (
+        <div style={{ marginTop: '0.6rem', fontSize: '0.75rem', fontWeight: 600, color: s.earningsRisk ? '#fca5a5' : '#fcd34d' }}>
+          {s.earningsRisk ? `⛔ 到期前有财报（${s.earningsDate}），股价可能跳空，下方概率不可靠` : '❔ 财报日期未知，下单前请自行核对'}
+        </div>
+      )}
+
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(80px, 1fr))', gap: '0.7rem', marginTop: '0.8rem' }}>
         {isCredit
           ? <Metric label="净信用" value={fmt$((s.netCredit || 0) * 100)} color="#10b981" />
           : <Metric label="净借记" value={fmt$((s.netDebit || 0) * 100)} color="#60a5fa" />}
         <Metric label="最大盈利" value={fmt$(s.maxProfit)} color="#10b981" />
         <Metric label="最大亏损" value={fmt$(s.maxLoss)} color="#ef4444" />
-        {s.pop != null && <Metric label="POP" value={`${s.pop}%`} />}
+        {s.pop != null && <Metric label="到期盈利概率" value={`${s.pop}%`} tip="模型估计到期时股价落在盈亏平衡点有利一侧的概率，未扣手续费。" />}
         {s.creditWidthPct != null && <Metric label="信用/宽度" value={`${s.creditWidthPct}%`} color={s.creditWidthPct >= 33 ? '#10b981' : undefined} />}
         {s.riskReward != null && <Metric label="盈亏比" value={s.riskReward} />}
         {s.moveEdge != null && <Metric label="波动优势" value={`${s.moveEdge > 0 ? '+' : ''}${s.moveEdge}%`} color={s.moveEdge > 0 ? '#10b981' : '#ef4444'}
@@ -217,7 +224,8 @@ export default function SpreadsTab() {
       ) : results.length ? (
         <>
           <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: '0.8rem' }}>
-            找到 {results.length} 个组合，按甜点评分排序{data?.cached ? '（缓存）' : ''}。
+            找到 {results.length} 个组合，按评分排序{data?.cached ? '（缓存）' : ''}；收权利金的组合若跨财报则排在最后。
+            金额按可立即成交的价格算（卖出取 Bid，买入取 Ask）。数据源：{SOURCE_LABELS[results[0].source] || results[0].source}
           </div>
           {results.map((s, i) => <SpreadCard key={`${s.symbol}-${i}`} s={s} />)}
         </>

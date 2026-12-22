@@ -2,27 +2,7 @@
 盈亏图 / 情景分析：给定任意腿组合，计算到期盈亏曲线 + 用 Black-Scholes
 估算「当前 / 到期前中途」的盈亏面（价格网格 × IV 档 × 剩余时间）。
 """
-import math
-
-from .greeks import calc_black_scholes, _norm_cdf
-
-_R = 0.05
-
-
-def _bs_price(spot: float, strike: float, dte: int, iv: float, opt_type: str) -> float:
-    """Black-Scholes 期权理论价（per share）。"""
-    T = dte / 365.0
-    if T <= 0:
-        # 到期日：内在价值
-        return max(0.0, (spot - strike) if opt_type == "call" else (strike - spot))
-    if iv <= 0 or spot <= 0 or strike <= 0:
-        return 0.0
-    d1 = (math.log(spot / strike) + (_R + 0.5 * iv ** 2) * T) / (iv * math.sqrt(T))
-    d2 = d1 - iv * math.sqrt(T)
-    if opt_type == "call":
-        return spot * _norm_cdf(d1) - strike * math.exp(-_R * T) * _norm_cdf(d2)
-    return strike * math.exp(-_R * T) * _norm_cdf(-d2) - spot * _norm_cdf(-d1)
-
+from .greeks import bs_price as _bs_price
 
 def _leg_value(leg: dict, spot: float, dte: int, iv_shift: float = 0.0) -> float:
     """单腿在给定现价/剩余天数下的价值（含方向符号，per contract=×100）。"""
