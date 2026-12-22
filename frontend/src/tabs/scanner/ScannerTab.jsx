@@ -184,7 +184,7 @@ function MarketScanner() {
               <button
                 onClick={() => toggleStrategy(value)}
                 style={{
-                  padding: '0.35rem 0.9rem', borderRadius: '999px', cursor: 'pointer', fontSize: '0.8rem',
+                  padding: '0.35rem 0.9rem', borderRadius: '999px', cursor: 'pointer', fontSize: '0.8rem', whiteSpace: 'nowrap',
                   fontWeight: selectedStrategies.includes(value) ? 700 : 400,
                   border: `1px solid ${selectedStrategies.includes(value) ? 'rgba(96,165,250,0.6)' : 'rgba(255,255,255,0.1)'}`,
                   background: selectedStrategies.includes(value) ? 'rgba(59,130,246,0.2)' : 'transparent',
