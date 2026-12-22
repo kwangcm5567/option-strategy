@@ -1,8 +1,9 @@
 """
 专业组合风险台：Beta 加权 Delta（SPY 等价敞口）、相关性/行业集中度、
-历史模拟 VaR、情景压力测试（2008/COVID/利率冲击）。
+历史模拟 VaR、情景压力测试（2008/COVID 等大盘涨跌）。
 
-价格与 Beta 用 CBOE 日线历史（不封机房 IP）；持仓来自 SQLite。
+价格、Beta 和波动率（近 21 日实际波动）来自日线历史；持仓来自 SQLite。
+取不到行情的标的不计入任何数字，在 missingSymbols 里列出。
 """
 import logging
 import math
@@ -11,7 +12,8 @@ from datetime import datetime
 import pandas as pd
 
 from database import get_conn
-from . import cboe
+from . import history
+from .chains import DataSourceUnavailable
 from .greeks import calc_black_scholes
 
 logger = logging.getLogger(__name__)
@@ -32,7 +34,7 @@ SECTOR_MAP = {
     "BA": "工业", "CAT": "工业", "GE": "工业", "LIN": "材料",
 }
 
-# 历史压力情景（标的价格冲击 + VIX/IV 冲击的绝对波动点数）
+# 历史压力情景（大盘涨跌幅，个股按 Beta 放大 + IV 冲击的绝对波动点数）
 STRESS_SCENARIOS = {
     "2008金融危机": {"priceShock": -0.40, "ivShock": 0.40},
     "2020疫情暴跌": {"priceShock": -0.30, "ivShock": 0.50},
@@ -43,8 +45,11 @@ STRESS_SCENARIOS = {
 }
 
 
+_MAX_DROP = -0.95   # 高 Beta 放大后的单只标的跌幅下限，股价不能归零或变负
+
+
 def _returns(symbol: str) -> pd.Series | None:
-    hist = cboe.fetch_history(symbol)
+    hist = history.daily(symbol)
     if hist.empty or len(hist) < 30:
         return None
     return hist["Close"].pct_change().dropna()
@@ -81,7 +86,41 @@ def _latest_account_snapshot() -> dict | None:
     return dict(row) if row else None
 
 
-def _stock_exposure(holdings: list[dict], price_map: dict, beta_map: dict, spy_price: float) -> dict:
+def _beta_or_market(beta_map: dict, symbol: str) -> float:
+    """算不出 Beta 时按 1 处理；0 是有效值（如黄金），不能当成缺失。"""
+    beta = beta_map.get(symbol)
+    return 1.0 if beta is None else beta
+
+
+def _option_legs(positions: list[dict], price_map: dict, ret_map: dict, today) -> list[dict]:
+    """把期权持仓整理成估值参数；没有现价的跳过。"""
+    legs = []
+    for pos in positions:
+        sym = pos["symbol"]
+        spot = price_map.get(sym)
+        if not spot:
+            continue
+        exp = datetime.strptime(pos["expiration_date"], "%Y-%m-%d").date()
+        r = ret_map.get(sym)
+        legs.append({
+            "id": pos["id"], "symbol": sym, "strategy": pos["strategy"],
+            "spot": spot, "strike": pos["strike"], "dte": max(1, (exp - today).days),
+            "sigma": float(r.tail(21).std() * math.sqrt(252)) if r is not None and len(r) >= 21 else 0.3,
+            "type": "put" if "put" in pos["strategy"] else "call",
+            "mult": pos["quantity"] * 100 * (-1 if pos["strategy"].startswith("sell_") else 1),
+        })
+    return legs
+
+
+def _leg_pnl(leg: dict, price_change: float, iv_change: float = 0.0, days: int = 0) -> float:
+    """标的涨跌 price_change、IV 变动 iv_change、过去 days 天后，这条腿的盈亏（完整重估）。"""
+    base = _reval_price(leg["spot"], leg["strike"], leg["dte"], leg["sigma"], leg["type"])
+    new = _reval_price(leg["spot"] * (1 + price_change), leg["strike"], leg["dte"] - days,
+                       max(min(0.05, leg["sigma"]), leg["sigma"] + iv_change), leg["type"])
+    return (new - base) * leg["mult"]
+
+
+def _stock_exposure(holdings: list[dict], price_map: dict, beta_map: dict, spy_price: float | None) -> dict:
     """正股在 delta / beta加权delta / 行业与个股集中度 上的贡献（delta=1/股，多头持仓）。"""
     total_delta = 0.0
     beta_weighted_delta = 0.0
@@ -97,10 +136,9 @@ def _stock_exposure(holdings: list[dict], price_map: dict, beta_map: dict, spy_p
         qty = h["quantity"]
         total_delta += qty
 
-        beta = beta_map.get(sym) or 1.0
-        dollar_delta = qty * S
-        bwd = dollar_delta * beta / spy_price
-        beta_weighted_delta += bwd
+        beta = _beta_or_market(beta_map, sym)
+        bwd = qty * S * beta / spy_price if spy_price else None
+        beta_weighted_delta += bwd or 0.0
 
         notional = abs(qty) * S
         sector = SECTOR_MAP.get(sym, "其他")
@@ -109,7 +147,8 @@ def _stock_exposure(holdings: list[dict], price_map: dict, beta_map: dict, spy_p
 
         details.append({
             "symbol": sym, "quantity": qty, "beta": beta,
-            "delta": round(float(qty), 1), "betaWeightedDelta": round(bwd, 2),
+            "delta": round(float(qty), 1),
+            "betaWeightedDelta": round(bwd, 2) if bwd is not None else None,
         })
 
     return {
@@ -137,53 +176,46 @@ def analyze_portfolio() -> dict:
         for sym, r in ret_map.items()
     }
 
-    # 现价：用各标的历史最后一根收盘（CBOE），兜底用行权价
+    # 现价：各标的日线最后一根收盘
     price_map = {}
-    for sym in symbols:
-        hist = cboe.fetch_history(sym)
+    for sym in {*symbols, "SPY"}:
+        hist = history.daily(sym)
         price_map[sym] = float(hist["Close"].iloc[-1]) if not hist.empty else None
+    missing = [sym for sym in symbols if not price_map[sym]]
+    if len(missing) == len(symbols):
+        raise DataSourceUnavailable("行情数据源暂时不可用（所有持仓标的都取不到日线），请稍后再试")
 
     total_delta = total_theta = total_vega = 0.0
     beta_weighted_delta = 0.0
-    spy_price = price_map.get("SPY") or 500.0
+    spy_price = price_map["SPY"]
     by_sector: dict[str, float] = {}
     by_symbol_exposure: dict[str, float] = {}
     position_details = []
 
-    for pos in positions:
-        sym = pos["symbol"]
-        S = price_map.get(sym) or pos["strike"]
-        exp = datetime.strptime(pos["expiration_date"], "%Y-%m-%d").date()
-        dte = max(1, (exp - today).days)
-        r = ret_map.get(sym)
-        sigma = float(r.tail(21).std() * math.sqrt(252)) if r is not None and len(r) >= 21 else 0.3
-        opt_type = "put" if "put" in pos["strategy"] else "call"
-        bs = calc_black_scholes(S, pos["strike"], dte, sigma, opt_type)
+    for leg in _option_legs(positions, price_map, ret_map, today):
+        sym, S = leg["symbol"], leg["spot"]
+        bs = calc_black_scholes(S, leg["strike"], leg["dte"], leg["sigma"], leg["type"])
         if not bs:
             continue
-
-        qty = pos["quantity"]
-        mult = qty * 100
-        sign = -1 if pos["strategy"].startswith("sell_") else 1
-        pos_delta = bs["delta"] * mult * sign
+        pos_delta = bs["delta"] * leg["mult"]
 
         total_delta += pos_delta
-        total_theta += bs["theta_day"] * mult * sign
-        total_vega += bs["vega_1pct"] * mult * sign
+        total_theta += bs["theta_day"] * leg["mult"]
+        total_vega += bs["vega_1pct"] * leg["mult"]
 
-        beta = beta_map.get(sym) or 1.0
+        beta = _beta_or_market(beta_map, sym)
         # Beta 加权 Delta：折算成 SPY 等价 delta（$ 敞口/SPY价）
-        dollar_delta = pos_delta * S
-        beta_weighted_delta += dollar_delta * beta / spy_price
+        bwd = pos_delta * S * beta / spy_price if spy_price else None
+        beta_weighted_delta += bwd or 0.0
 
         notional = abs(pos_delta) * S
         by_sector[SECTOR_MAP.get(sym, "其他")] = by_sector.get(SECTOR_MAP.get(sym, "其他"), 0) + notional
         by_symbol_exposure[sym] = by_symbol_exposure.get(sym, 0) + notional
 
         position_details.append({
-            "id": pos["id"], "symbol": sym, "strategy": pos["strategy"],
+            "id": leg["id"], "symbol": sym, "strategy": leg["strategy"],
             "beta": beta, "delta": round(pos_delta, 1),
-            "betaWeightedDelta": round(dollar_delta * beta / spy_price, 2),
+            "betaWeightedDelta": round(bwd, 2) if bwd is not None else None,
         })
 
     stock_stats = _stock_exposure(stock_holdings, price_map, beta_map, spy_price)
@@ -204,21 +236,22 @@ def analyze_portfolio() -> dict:
     # ── 相关性矩阵（标的日收益）──
     corr = _correlation_matrix(ret_map)
 
-    # ── 历史模拟 VaR（组合 delta 敞口 × 各标的日收益）──
+    # ── 历史模拟 VaR（按各标的日收益完整重估）──
     var_metrics = _historical_var(positions, price_map, ret_map, today, stock_holdings=stock_holdings)
 
     # ── 情景压力测试 ──
-    stress = _stress_test(positions, price_map, ret_map, today, stock_holdings=stock_holdings)
+    stress = _stress_test(positions, price_map, ret_map, today, stock_holdings=stock_holdings, beta_map=beta_map)
     margin_buffer = _margin_buffer(_latest_account_snapshot())
 
     return {
         "empty": False,
+        "missingSymbols": missing,
         "greeks": {
             "totalDelta": round(total_delta, 1),
             "totalTheta": round(total_theta, 2),
             "totalVega": round(total_vega, 2),
-            "betaWeightedDelta": round(beta_weighted_delta, 2),
-            "spyEquivalent": round(beta_weighted_delta * spy_price, 0),
+            "betaWeightedDelta": round(beta_weighted_delta, 2) if spy_price else None,
+            "spyEquivalent": round(beta_weighted_delta * spy_price, 0) if spy_price else None,
         },
         "concentration": {
             "hhi": round(hhi, 3),
@@ -247,86 +280,53 @@ def _correlation_matrix(ret_map: dict) -> dict:
     return {"symbols": syms, "matrix": matrix}
 
 
-def _position_dollar_delta(pos: dict, price_map: dict, ret_map: dict, today) -> tuple[float, str]:
-    sym = pos["symbol"]
-    S = price_map.get(sym) or pos["strike"]
-    exp = datetime.strptime(pos["expiration_date"], "%Y-%m-%d").date()
-    dte = max(1, (exp - today).days)
-    r = ret_map.get(sym)
-    sigma = float(r.tail(21).std() * math.sqrt(252)) if r is not None and len(r) >= 21 else 0.3
-    opt_type = "put" if "put" in pos["strategy"] else "call"
-    bs = calc_black_scholes(S, pos["strike"], dte, sigma, opt_type)
-    if not bs:
-        return 0.0, sym
-    sign = -1 if pos["strategy"].startswith("sell_") else 1
-    return bs["delta"] * pos["quantity"] * 100 * sign * S, sym
-
-
 def _historical_var(positions, price_map, ret_map, today, stock_holdings=None, confidence=0.95) -> dict:
-    """一日历史模拟 VaR：用各标的过去 1 年日收益 × 持仓 $Delta 求组合日 P&L 分布。"""
-    dollar_deltas = {}
-    for pos in positions:
-        dd, sym = _position_dollar_delta(pos, price_map, ret_map, today)
-        dollar_deltas[sym] = dollar_deltas.get(sym, 0) + dd
-
+    """一日历史模拟 VaR：把过去 1 年每天的涨跌套到当前持仓上，期权完整重估（IV 假设不变）。"""
+    legs = [leg for leg in _option_legs(positions, price_map, ret_map, today)
+            if ret_map.get(leg["symbol"]) is not None]
+    stock_value: dict[str, float] = {}
     for h in (stock_holdings or []):
         sym = h["symbol"]
-        S = price_map.get(sym)
-        if S:
-            dollar_deltas[sym] = dollar_deltas.get(sym, 0) + h["quantity"] * S
+        if price_map.get(sym) and ret_map.get(sym) is not None:
+            stock_value[sym] = stock_value.get(sym, 0) + h["quantity"] * price_map[sym]
 
-    valid_syms = [s for s in dollar_deltas if ret_map.get(s) is not None]
-    if not valid_syms:
+    syms = sorted({leg["symbol"] for leg in legs} | set(stock_value))
+    if not syms:
         return {"oneDayVar95": None, "expectedShortfall": None}
 
-    df = pd.concat([ret_map[s] for s in valid_syms], axis=1, join="inner")
-    df.columns = valid_syms
-    port_pnl = sum(df[s] * dollar_deltas[s] for s in valid_syms).dropna()
-    if port_pnl.empty:
+    df = pd.concat([ret_map[s] for s in syms], axis=1, join="inner").dropna()
+    df.columns = syms
+    if df.empty:
         return {"oneDayVar95": None, "expectedShortfall": None}
 
-    var = float(port_pnl.quantile(1 - confidence))
-    es = float(port_pnl[port_pnl <= var].mean()) if (port_pnl <= var).any() else var
+    pnl = pd.Series([
+        sum(value * day[sym] for sym, value in stock_value.items())
+        + sum(_leg_pnl(leg, day[leg["symbol"]], days=1) for leg in legs)
+        for day in df.to_dict("records")
+    ])
+    var = float(pnl.quantile(1 - confidence))
+    es = float(pnl[pnl <= var].mean())
     return {
         "oneDayVar95": round(-var, 2),
         "expectedShortfall": round(-es, 2),
-        "sampleDays": len(port_pnl),
+        "sampleDays": len(pnl),
     }
 
 
-def _stress_test(positions, price_map, ret_map, today, stock_holdings=None) -> list[dict]:
-    """各历史情景下的组合 P&L（用 BS 全重估，非线性 delta 近似）。"""
+def _stress_test(positions, price_map, ret_map, today, stock_holdings=None, beta_map=None) -> list[dict]:
+    """各历史情景下的组合 P&L：大盘冲击按 Beta 放大到个股，期权完整重估。"""
+    beta_map = beta_map or {}
+    legs = _option_legs(positions, price_map, ret_map, today)
     out = []
     for name, sc in STRESS_SCENARIOS.items():
-        total_pnl = 0.0
-        for pos in positions:
-            sym = pos["symbol"]
-            S = price_map.get(sym) or pos["strike"]
-            exp = datetime.strptime(pos["expiration_date"], "%Y-%m-%d").date()
-            dte = max(1, (exp - today).days)
-            r = ret_map.get(sym)
-            base_sigma = float(r.tail(21).std() * math.sqrt(252)) if r is not None and len(r) >= 21 else 0.3
-            opt_type = "put" if "put" in pos["strategy"] else "call"
+        def move(sym: str) -> float:
+            return max(_MAX_DROP, sc["priceShock"] * _beta_or_market(beta_map, sym))
 
-            base = calc_black_scholes(S, pos["strike"], dte, base_sigma, opt_type)
-            shocked = calc_black_scholes(
-                S * (1 + sc["priceShock"]), pos["strike"], dte,
-                max(0.05, base_sigma + sc["ivShock"]), opt_type,
-            )
-            if not base or not shocked:
-                continue
-            base_px = _reval_price(S, pos["strike"], dte, base_sigma, opt_type)
-            shk_px = _reval_price(S * (1 + sc["priceShock"]), pos["strike"], dte,
-                                  max(0.05, base_sigma + sc["ivShock"]), opt_type)
-            sign = -1 if pos["strategy"].startswith("sell_") else 1
-            # 期权持有者 P&L = (新价 - 旧价) × sign × 合约数
-            total_pnl += (shk_px - base_px) * sign * pos["quantity"] * 100
+        total_pnl = sum(_leg_pnl(leg, move(leg["symbol"]), sc["ivShock"]) for leg in legs)
         for h in (stock_holdings or []):
-            sym = h["symbol"]
-            S = price_map.get(sym)
-            if not S:
-                continue
-            total_pnl += h["quantity"] * S * sc["priceShock"]
+            S = price_map.get(h["symbol"])
+            if S:
+                total_pnl += h["quantity"] * S * move(h["symbol"])
         out.append({"scenario": name, "pnl": round(total_pnl, 2), **sc})
     return out
 

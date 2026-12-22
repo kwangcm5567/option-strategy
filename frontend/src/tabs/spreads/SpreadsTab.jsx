@@ -14,15 +14,15 @@ const STRATEGIES = [
   { id: 'long_strangle', label: '买入宽跨', desc: '预期大波动 · 便宜', kind: 'vol' },
 ];
 
-function fmt$(v) {
+function fmt$(v, digits = 0) {
   if (v == null) return '—';
   const n = Number(v);
-  return `${n < 0 ? '-$' : '$'}${Math.abs(n).toLocaleString(undefined, { maximumFractionDigits: 0 })}`;
+  return `${n < 0 ? '-$' : '$'}${Math.abs(n).toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits })}`;
 }
 
-function Metric({ label, value, color }) {
+function Metric({ label, value, color, tip }) {
   return (
-    <div>
+    <div title={tip}>
       <div style={{ fontSize: '0.68rem', color: 'var(--text-secondary)', marginBottom: 2 }}>{label}</div>
       <div style={{ fontSize: '0.92rem', fontWeight: 700, color: color || 'var(--text-primary)' }}>{value}</div>
     </div>
@@ -141,8 +141,9 @@ function SpreadCard({ s }) {
         {s.pop != null && <Metric label="POP" value={`${s.pop}%`} />}
         {s.creditWidthPct != null && <Metric label="信用/宽度" value={`${s.creditWidthPct}%`} color={s.creditWidthPct >= 33 ? '#10b981' : undefined} />}
         {s.riskReward != null && <Metric label="盈亏比" value={s.riskReward} />}
-        {s.moveEdge != null && <Metric label="波动优势" value={`${s.moveEdge}%`} color={s.moveEdge > 0 ? '#10b981' : '#ef4444'} />}
-        {s.netTheta != null && <Metric label="净Theta/日" value={fmt$(s.netTheta)} color={s.netTheta >= 0 ? '#10b981' : '#ef4444'} />}
+        {s.moveEdge != null && <Metric label="波动优势" value={`${s.moveEdge > 0 ? '+' : ''}${s.moveEdge}%`} color={s.moveEdge > 0 ? '#10b981' : '#ef4444'}
+          tip={`按近一年实际波动（年化 ${s.realizedVol}%）重新估值，和现价差多少。正数＝期权相对便宜，负数＝相对贵。财报等事件不在内。`} />}
+        {s.netTheta != null && <Metric label="净Theta/日" value={fmt$(s.netTheta, 2)} color={s.netTheta >= 0 ? '#10b981' : '#ef4444'} />}
         {s.netDelta != null && <Metric label="净Delta" value={s.netDelta} />}
       </div>
 
@@ -150,7 +151,7 @@ function SpreadCard({ s }) {
         <div style={{ marginTop: '1rem', borderTop: '1px solid rgba(255,255,255,0.08)', paddingTop: '1rem' }}>
           <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginBottom: '0.5rem' }}>
             盈亏图（🟢到期 · 🔵当前 · 🟣中途）
-            {(s.lowerBreakEven != null || s.upperBreakEven != null) &&
+            {(s.lowerBreakEven ?? s.breakEven) != null &&
               <span> · 盈亏平衡 {s.lowerBreakEven ?? s.breakEven}{s.upperBreakEven ? ` ~ ${s.upperBreakEven}` : ''}</span>}
           </div>
           {loadingPayoff ? <LoadingSpinner message="计算盈亏曲线…" />

@@ -25,7 +25,7 @@ function StressBars({ stress }) {
     <div className="glass-panel" style={{ padding: '1.1rem', marginBottom: '1.2rem' }}>
       <h3 style={{ fontSize: '0.95rem', fontWeight: 700, marginBottom: '0.2rem' }}>情景压力测试</h3>
       <p style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', marginBottom: '0.9rem' }}>
-        历史极端行情下，当前组合的估算盈亏（Black-Scholes 全重估）。
+        大盘出现这种涨跌时，当前组合的估算盈亏。个股涨跌按各自 Beta 放大，期权用 Black-Scholes 重新估值。
       </p>
       {stress.map(s => {
         const pos = s.pnl >= 0;
@@ -34,7 +34,7 @@ function StressBars({ stress }) {
           <div key={s.scenario} style={{ marginBottom: '0.7rem' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.78rem', marginBottom: 3 }}>
               <span>{s.scenario} <span style={{ color: 'var(--text-secondary)', fontSize: '0.68rem' }}>
-                （价{s.priceShock > 0 ? '+' : ''}{(s.priceShock * 100).toFixed(0)}% · IV{s.ivShock > 0 ? '+' : ''}{(s.ivShock * 100).toFixed(0)}）</span></span>
+                （大盘{s.priceShock > 0 ? '+' : ''}{(s.priceShock * 100).toFixed(0)}% · IV{s.ivShock > 0 ? '+' : ''}{(s.ivShock * 100).toFixed(0)}）</span></span>
               <b style={{ color: pos ? '#10b981' : '#ef4444' }}>{fmt$(s.pnl)}</b>
             </div>
             <div style={{ height: 6, background: 'rgba(255,255,255,0.06)', borderRadius: 3, position: 'relative' }}>
@@ -134,7 +134,7 @@ export default function RiskTab() {
             <Shield size={22} /> 组合风险台
           </h2>
           <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem' }}>
-            Beta 加权敞口、相关性、集中度、VaR 与压力测试 —— 机构级组合视角。
+            Beta 加权敞口、相关性、集中度、VaR 与压力测试。期权按近 21 日实际波动率估值，不是市场 IV。
           </p>
         </div>
         <button onClick={() => refetch()} disabled={loading}
@@ -155,9 +155,17 @@ export default function RiskTab() {
         </div>
       ) : (
         <>
+          {r.missingSymbols?.length > 0 && (
+            <div role="alert" style={{
+              padding: '0.7rem 1rem', marginBottom: '1rem', borderRadius: 8, fontSize: '0.82rem',
+              background: 'rgba(239,68,68,0.1)', border: '1px solid rgba(239,68,68,0.35)', color: '#fca5a5',
+            }}>
+              ⚠️ 取不到 {r.missingSymbols.join('、')} 的行情，<b>以下数字都不包含这些持仓</b>，请稍后刷新。
+            </div>
+          )}
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.8rem', marginBottom: '1.2rem' }}>
-            <StatTile label="Beta 加权 Delta" value={r.greeks.betaWeightedDelta}
-              sub={`≈ ${fmt$(r.greeks.spyEquivalent)} SPY 等价敞口`}
+            <StatTile label="Beta 加权 Delta" value={r.greeks.betaWeightedDelta ?? '—'}
+              sub={r.greeks.betaWeightedDelta == null ? '取不到 SPY 行情' : `≈ ${fmt$(r.greeks.spyEquivalent)} SPY 等价敞口`}
               color={Math.abs(r.greeks.betaWeightedDelta) > 100 ? '#f59e0b' : '#10b981'}
               tip="全组合折算成 SPY 股数的方向性敞口。>0 偏多，<0 偏空。" />
             <StatTile label="裸 Delta" value={r.greeks.totalDelta} />
@@ -167,7 +175,7 @@ export default function RiskTab() {
               sub="IV 每+1% 的盈亏" color={r.greeks.totalVega >= 0 ? '#60a5fa' : '#ef4444'} />
             <StatTile label="1日 VaR (95%)" value={fmt$(r.var?.oneDayVar95)}
               color="#ef4444" sub={r.var?.expectedShortfall ? `ES ${fmt$(r.var.expectedShortfall)}` : null}
-              tip="95% 置信下，单日最大可能亏损（历史模拟法）。" />
+              tip="把过去一年每天的涨跌套到当前持仓上，95% 的日子亏损不超过这个数。假设 IV 不变，暴跌日实际亏损会更大。" />
           </div>
 
           <StressBars stress={r.stress} />

@@ -1,9 +1,10 @@
 # Strategy review and simplified scanner
 
 The project is a useful options research dashboard, but its previous scores and
-stock-price statistics did not establish a profitable trading strategy. The new
-default is a small, cost-aware cash-secured put screen. Advanced tools remain
-available through **高级扫描**. No trades are submitted by this change.
+stock-price statistics did not establish a profitable trading strategy. This
+change added a small, cost-aware cash-secured put screen for ETFs. The home page
+opens on the full-market scan (**全市场扫描**); the ETF screen is available through
+**简单模式 · ETF 现金担保 Put**. No trades are submitted by this change.
 
 ## What changed
 

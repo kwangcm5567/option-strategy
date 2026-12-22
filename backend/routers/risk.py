@@ -3,11 +3,12 @@
 
 缓存 key 带持仓指纹：持仓一变 key 就变，旧缓存自然失效，无需手动清。
 """
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 
 from database import get_conn
 from services import risk
 from services import cache as cache_svc
+from services.chains import DataSourceUnavailable
 
 router = APIRouter()
 
@@ -40,6 +41,10 @@ def portfolio_risk():
     if cached is not None:
         return {"data": cached, "cached": True}
 
-    result = risk.analyze_portfolio()
-    cache_svc.set(cache_key, result)
+    try:
+        result = risk.analyze_portfolio()
+    except DataSourceUnavailable as e:
+        raise HTTPException(502, str(e))
+    if not result.get("missingSymbols"):
+        cache_svc.set(cache_key, result)
     return {"data": result, "cached": False}
