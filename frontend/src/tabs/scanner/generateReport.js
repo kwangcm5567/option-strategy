@@ -98,6 +98,9 @@ export function generateReport(options, { scanTime, filters } = {}) {
       : opt.earningsKnown === false
         ? '<div style="margin-top:0.75rem;padding:0.5rem 0.85rem;background:#fffbeb;border:1px solid #fcd34d;border-radius:6px;color:#92400e;font-size:0.82rem">❔ 财报日期未知，下单前请自行核对</div>'
         : '';
+    const spreadWarn = opt.wideSpread
+      ? `<div style="margin-top:0.75rem;padding:0.5rem 0.85rem;background:#fef2f2;border:1px solid #fca5a5;border-radius:6px;color:#dc2626;font-size:0.82rem">↔️ 买卖价差过大（权利金的 ${opt.bidAskSpreadPct}%），下单前看券商实际报价，用限价单</div>`
+      : '';
     const deltaStr  = opt.delta != null ? `<div style="${kpiStyle}"><div style="${kpiLabelStyle}">Delta</div><div style="${kpiValStyle}">${opt.delta.toFixed(2)}</div></div>` : '';
     const priceStr  = opt.currentPrice != null ? `<div style="${kpiStyle}"><div style="${kpiLabelStyle}">当前股价</div><div style="${kpiValStyle}">$${opt.currentPrice.toFixed(2)}</div></div>` : '';
     const sigmaStr  = opt.stdDistance != null ? `<div style="${kpiStyle}"><div style="${kpiLabelStyle}">σ 距离</div><div style="${kpiValStyle}">${opt.stdDistance.toFixed(2)}σ</div></div>` : '';
@@ -122,6 +125,7 @@ export function generateReport(options, { scanTime, filters } = {}) {
           <strong>📋 交易计划：</strong>${actionPlan}
         </div>
         ${earningsWarn}
+        ${spreadWarn}
       </div>`;
   }).join('');
 
