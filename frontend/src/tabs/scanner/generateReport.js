@@ -81,6 +81,7 @@ export function generateReport(options, { scanTime, filters } = {}) {
         <td style="text-align:right">$${Math.round((opt.premium ?? 0) * 100)}/张</td>
         <td style="text-align:center;white-space:nowrap">${opt.expirationDate ?? '—'}</td>
         <td style="text-align:center">${opt.dte ?? '—'} 天</td>
+        <td style="text-align:center;font-weight:700">${opt.popProfit != null ? opt.popProfit.toFixed(0) + '%' : '—'}</td>
         <td style="text-align:center;font-weight:700;color:${wrColor}">${wr}</td>
         <td style="text-align:center;font-weight:700;color:#2563eb">${ann}</td>
         <td style="text-align:center">${opt.ivRank != null ? opt.ivRank.toFixed(0) + '%' : '—'}</td>
@@ -94,7 +95,9 @@ export function generateReport(options, { scanTime, filters } = {}) {
       ? `<div style="margin-top:0.75rem;padding:0.5rem 0.85rem;background:#fffbeb;border:1px solid #fcd34d;border-radius:6px;color:#92400e;font-size:0.82rem">
            ⚠️ 财报日 ${opt.earningsDate}${opt.earningsRisk ? ' — 到期前有财报，IV Crush 风险高！请谨慎' : ''}
          </div>`
-      : '';
+      : opt.earningsKnown === false
+        ? '<div style="margin-top:0.75rem;padding:0.5rem 0.85rem;background:#fffbeb;border:1px solid #fcd34d;border-radius:6px;color:#92400e;font-size:0.82rem">❔ 财报日期未知，下单前请自行核对</div>'
+        : '';
     const deltaStr  = opt.delta != null ? `<div style="${kpiStyle}"><div style="${kpiLabelStyle}">Delta</div><div style="${kpiValStyle}">${opt.delta.toFixed(2)}</div></div>` : '';
     const priceStr  = opt.currentPrice != null ? `<div style="${kpiStyle}"><div style="${kpiLabelStyle}">当前股价</div><div style="${kpiValStyle}">$${opt.currentPrice.toFixed(2)}</div></div>` : '';
     const sigmaStr  = opt.stdDistance != null ? `<div style="${kpiStyle}"><div style="${kpiLabelStyle}">σ 距离</div><div style="${kpiValStyle}">${opt.stdDistance.toFixed(2)}σ</div></div>` : '';
@@ -109,8 +112,9 @@ export function generateReport(options, { scanTime, filters } = {}) {
           <div style="${kpiStyle}"><div style="${kpiLabelStyle}">行权价</div><div style="${kpiValStyle}">$${opt.strike}</div></div>
           <div style="${kpiStyle}"><div style="${kpiLabelStyle}">权利金</div><div style="${kpiValStyle}">$${(opt.premium ?? 0).toFixed(2)}/股（$${Math.round((opt.premium ?? 0) * 100)}/张）</div></div>
           <div style="${kpiStyle}"><div style="${kpiLabelStyle}">到期日 / DTE</div><div style="${kpiValStyle}">${opt.expirationDate ?? '—'} / ${opt.dte ?? '—'} 天</div></div>
+          <div style="${kpiStyle}"><div style="${kpiLabelStyle}">到期盈利概率（模型）</div><div style="${kpiValStyle}">${opt.popProfit != null ? opt.popProfit.toFixed(0) + '%' : '—'}</div></div>
           <div style="${kpiStyle}"><div style="${kpiLabelStyle}">历史触及/未触及</div><div style="font-weight:700;font-size:0.92rem;color:${opt.popEmpirical != null && opt.popEmpirical >= 75 ? '#059669' : '#d97706'}">${opt.popEmpirical != null ? opt.popEmpirical.toFixed(0) + '%' : '—'}</div></div>
-          <div style="${kpiStyle}"><div style="${kpiLabelStyle}">年化回报</div><div style="font-weight:700;font-size:0.92rem;color:#2563eb">${opt.annualizedReturn != null ? opt.annualizedReturn.toFixed(0) + '%' : '—'}</div></div>
+          <div style="${kpiStyle}"><div style="${kpiLabelStyle}">年化回报</div><div style="font-weight:700;font-size:0.92rem;color:#2563eb">${opt.annualizedReturn != null ? opt.annualizedReturn.toFixed(0) + '%' : '不适用'}</div></div>
           <div style="${kpiStyle}"><div style="${kpiLabelStyle}">IV Rank</div><div style="${kpiValStyle}">${opt.ivRank != null ? opt.ivRank.toFixed(0) + '%' : '—'}</div></div>
           ${deltaStr}${priceStr}${sigmaStr}
         </div>
@@ -161,7 +165,7 @@ tr:hover td{background:#f8fafc}
   <h2>📋 快速参考一览</h2>
   <table>
     <thead>
-      <tr><th>#</th><th>标的</th><th>策略</th><th>行权价</th><th>权利金</th><th>到期日</th><th>DTE</th><th>历史触及/未触及</th><th>年化回报</th><th>IV Rank</th></tr>
+      <tr><th>#</th><th>标的</th><th>策略</th><th>行权价</th><th>权利金</th><th>到期日</th><th>DTE</th><th>到期盈利概率</th><th>历史触及/未触及</th><th>年化回报</th><th>IV Rank</th></tr>
     </thead>
     <tbody>${tableRows}</tbody>
   </table>

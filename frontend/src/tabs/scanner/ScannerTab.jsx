@@ -104,7 +104,7 @@ function buildEndpoint(strategies, dteMin, dteMax, ivRank, relaxed) {
 }
 
 const LS_ACCOUNT_KEY = 'alpha_account_size';
-const LS_DAILY_SCAN = 'alpha_daily_scan';
+const LS_DAILY_SCAN = 'alpha_daily_scan_v2';
 
 const todayKey = () => new Date().toISOString().slice(0, 10);
 
