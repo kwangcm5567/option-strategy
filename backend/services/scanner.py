@@ -4,9 +4,10 @@
 import logging
 import math
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -14,8 +15,9 @@ import requests
 import yfinance as yf
 
 from . import cboe, chains
-from .greeks import calc_black_scholes, calc_iv_rank, calc_expected_move, calc_p50
+from .greeks import calc_black_scholes, calc_iv_rank, calc_expected_move, calc_p50, prob_above, trading_days
 from .simple import SIMPLE_TICKERS, evaluate_put
+from .vol import _atm_iv
 
 logger = logging.getLogger(__name__)
 
@@ -96,9 +98,24 @@ FILTER_PROFILES = {
 
 # ─── 批量拉取财报日期（FMP 优先，yfinance fallback）────────────────────────
 
+_EARNINGS_TTL = 3600
+_earnings_cache: tuple[float, dict[str, date]] = (0.0, {})
+
+
 def _fetch_earnings_map() -> dict[str, int]:
-    """返回 {symbol: days_to_earnings}，1 次 FMP API 替代 20 次 yfinance 调用。"""
-    today = datetime.now()
+    """返回 {symbol: 距下一次财报的天数}；查不到日期的不在结果里，调用方须标为未知。"""
+    global _earnings_cache
+    today = datetime.now(ZoneInfo("America/New_York")).replace(tzinfo=None)
+    saved_at, dates = _earnings_cache
+    if not dates or time.time() - saved_at > _EARNINGS_TTL:
+        # 这次没查到的沿用上次查到的日期
+        dates = {**dates, **{sym: today.date() + timedelta(days=d) for sym, d in _load_earnings_days(today).items()}}
+        _earnings_cache = (time.time(), dates)
+    return {sym: (d - today.date()).days for sym, d in dates.items() if d >= today.date()}
+
+
+def _load_earnings_days(today: datetime) -> dict[str, int]:
+    """1 次 FMP API 覆盖全部标的，缺的再逐个查 yfinance。"""
     result: dict[str, int] = {}
 
     if FMP_API_KEY:
@@ -117,47 +134,40 @@ def _fetch_earnings_map() -> dict[str, int]:
                 for item in resp.json():
                     sym = item.get("symbol", "").upper()
                     date_str = item.get("date", "")
-                    if sym in TICKERS and date_str and sym not in result:
-                        dt = datetime.strptime(date_str, "%Y-%m-%d")
-                        result[sym] = (dt - today).days
+                    if sym in TICKERS and date_str:
+                        days = (date.fromisoformat(date_str) - today.date()).days
+                        if days >= 0:
+                            result[sym] = min(days, result.get(sym, days))
         except Exception:
             pass
 
-    for sym in [s for s in TICKERS if s not in result and s not in ETFS]:
+    def lookup(sym: str) -> int | None:
         try:
-            cal = yf.Ticker(sym).calendar
-            days = _earnings_days_from_calendar(cal, today)
-            if days is not None:
-                result[sym] = days
+            return _earnings_days_from_calendar(yf.Ticker(sym).calendar, today)
         except Exception:
-            pass
+            return None
 
+    missing = [s for s in TICKERS if s not in result and s not in ETFS]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        result.update({sym: days for sym, days in zip(missing, pool.map(lookup, missing)) if days is not None})
     return result
 
 
 def _earnings_days_from_calendar(cal, today: datetime) -> int | None:
-    """从 yfinance Ticker.calendar 返回值中解析下一次财报日期，返回距今天数。
+    """从 yfinance Ticker.calendar 返回值中解析下一次财报日期，返回距今天数；只有过去的日期时返回 None。
     yfinance 返回的日期是 date 对象（无 tzinfo），跟 datetime 类型的 today 直接相减
     会因类型不匹配抛 TypeError；这里统一转成 date 再相减。"""
-    dt = None
+    raw = []
     if isinstance(cal, dict):
-        dates = cal.get("Earnings Date") or cal.get("earningsDate") or []
-        if dates:
-            d = dates[0]
-            if isinstance(d, str):
-                dt = datetime.strptime(d[:10], "%Y-%m-%d")
-            elif hasattr(d, "tzinfo"):
-                dt = d.replace(tzinfo=None)
-            else:
-                dt = d
+        raw = cal.get("Earnings Date") or cal.get("earningsDate") or []
     elif hasattr(cal, "iloc") and "Earnings Date" in cal.index:
-        d = cal.loc["Earnings Date"].iloc[0]
-        dt = d.replace(tzinfo=None) if hasattr(d, "tzinfo") else d
+        raw = [cal.loc["Earnings Date"].iloc[0]]
 
-    if dt is None:
-        return None
-    dt_date = dt.date() if isinstance(dt, datetime) else dt
-    return (dt_date - today.date()).days
+    dates = [
+        date.fromisoformat(d[:10]) if isinstance(d, str) else d.date() if isinstance(d, datetime) else d
+        for d in raw
+    ]
+    return min(((d - today.date()).days for d in dates if d >= today.date()), default=None)
 
 
 # ─── 批量拉取除息日（FMP 优先）────────────────────────────────────────────
@@ -184,8 +194,8 @@ def _fetch_dividend_map() -> dict[str, str]:
         for item in resp.json():
             sym = item.get("symbol", "").upper()
             date_str = item.get("date", "")
-            if sym in TICKERS and date_str and sym not in result:
-                result[sym] = date_str
+            if sym in TICKERS and date_str:
+                result[sym] = min(date_str, result.get(sym, date_str))
         return result
     except Exception:
         return {}
@@ -206,7 +216,7 @@ def _precompute_windows(history_df: pd.DataFrame, dte: int) -> list[tuple]:
     """预计算每个下行窗口 (start_date, start_price, window_min, drop_pct)。"""
     if history_df.empty:
         return []
-    trading_dte = max(1, int(dte * 252 / 365))
+    trading_dte = trading_days(dte)
     windows = []
     for i in range(len(history_df) - trading_dte):
         window = history_df.iloc[i + 1: i + trading_dte + 1]
@@ -223,7 +233,7 @@ def _precompute_up_windows(history_df: pd.DataFrame, dte: int) -> list[tuple]:
     """预计算每个上行窗口 (start_date, start_price, window_max, gain_pct)。"""
     if history_df.empty:
         return []
-    trading_dte = max(1, int(dte * 252 / 365))
+    trading_dte = trading_days(dte)
     windows = []
     for i in range(len(history_df) - trading_dte):
         window = history_df.iloc[i + 1: i + trading_dte + 1]
@@ -267,7 +277,7 @@ def _calc_empirical_win_rate(history_df: pd.DataFrame, dte: int, current_price: 
     total_windows = len(_windows)
     safe_windows = 0
     triggered_events: list[dict] = []
-    trading_dte = max(1, int(dte * 252 / 365))
+    trading_dte = trading_days(dte)
 
     for start_date, start_price, window_min, drop_pct in _windows:
         if drop_pct < required_drop_pct:
@@ -323,12 +333,12 @@ def _empirical_win_put_buy(down_windows: list[tuple], distance_pct: float) -> fl
 # ─── 技术指标辅助（Buy Call timing）────────────────────────────────────────────
 
 def _calc_rsi(closes: pd.Series, period: int = 14) -> float:
-    """RSI-14。数据不足时返回中性值 50.0。"""
+    """RSI-14（Wilder 平滑，与行情软件一致）。数据不足时返回中性值 50.0。"""
     if len(closes) < period + 1:
         return 50.0
     delta = closes.diff()
-    gain  = delta.clip(lower=0).rolling(period).mean()
-    loss  = (-delta.clip(upper=0)).rolling(period).mean()
+    gain  = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False).mean()
+    loss  = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False).mean()
     last_loss = float(loss.iloc[-1])
     rs  = float(gain.iloc[-1]) / last_loss if last_loss > 0 else 100.0
     rsi = 100.0 - 100.0 / (1.0 + rs)
@@ -400,7 +410,7 @@ def _score(opt: dict) -> float:
         elif std_dist <= 1.5:
             std_dist_score = max(0.7, 1.0 - (std_dist - 1.2) / 0.3 * 0.3)
         else:
-            std_dist_score = max(0.3, 1.0 - (std_dist - 1.5) / 1.5 * 0.7)
+            std_dist_score = max(0.3, 0.7 - (std_dist - 1.5) / 1.5 * 0.4)
 
         return (
             roc_score * 0.30
@@ -411,20 +421,29 @@ def _score(opt: dict) -> float:
         )
 
     # ── 买方策略：技术时机主导，IV 便宜度次之 ──
-    # 技术时机（RSI + MACD + 双均线）
+    # 技术时机（RSI + MACD + 双均线）；买 Put 看跌，所有方向性信号取反
+    bullish = strategy == "buy_call"
     rsi_val = opt.get("rsi") or 50.0
+    if not bullish:
+        rsi_val = 100 - rsi_val
     rsi_s = (
         1.0 if 45 <= rsi_val <= 65 else
         0.6 if (35 <= rsi_val < 45 or 65 < rsi_val <= 70) else
         0.2 if rsi_val > 70 else 0.1
     )
+
+    def agrees(field: str) -> bool:
+        value = opt.get(field)
+        return value is not None and bool(value) == bullish
+
     macd_s = (
-        1.0 if (opt.get("macdBullish") and opt.get("macdAccel")) else
-        0.7 if opt.get("macdBullish") else 0.3
+        1.0 if agrees("macdBullish") and agrees("macdAccel") else
+        0.7 if agrees("macdBullish") else 0.3
     )
-    above50  = opt.get("aboveSma50", False)
-    above200 = opt.get("aboveSma200")
-    trend_s  = 1.0 if (above50 and above200) else 0.65 if above50 else 0.2
+    trend_s = (
+        1.0 if agrees("aboveSma50") and agrees("aboveSma200") else
+        0.65 if agrees("aboveSma50") else 0.2
+    )
     tech_score = rsi_s * 0.40 + macd_s * 0.35 + trend_s * 0.25
 
     # IV 便宜度（买方要低 IV Rank — 期权便宜才买）
@@ -437,7 +456,8 @@ def _score(opt: dict) -> float:
         0.75 if 0.30 <= delta_abs <= 0.65 else 0.35
     )
 
-    pop_e = (opt.get("popEmpirical") or 40) / 100
+    touched = opt.get("popEmpirical")
+    pop_e = (40 if touched is None else touched) / 100
 
     return (
         tech_score * 0.35
@@ -475,6 +495,7 @@ def _process_row(
     best_effort: bool = False,
     underlying_change_pct: float | None = None,
     source: str | None = None,
+    atm_iv: float | None = None,
 ) -> dict | None:
     dte = (datetime.strptime(date_str, "%Y-%m-%d").date() - today.date()).days
     if dte <= 0:
@@ -499,10 +520,12 @@ def _process_row(
     if premium < 0.05:
         return None
 
-    # IV：yfinance 原始值优先，不可靠时用历史波动率
-    # 盘前/休市时 bid=ask=0，yfinance 的 IV 退化为垃圾量化值（如 6.3/12.5/50），
-    # 会让 Delta 坍缩到 0、被门槛全过滤；此时一律改用历史波动率重估。
-    if iv < 0.005 or not quotes_live:
+    if quotes_live:
+        # 报价反推不出 IV，Delta 和概率都没有依据，不能拿历史波动率冒充
+        if iv < 0.005:
+            return None
+    else:
+        # 盘前/休市时 bid=ask=0，来源的 IV 是垃圾值，用历史波动率重估（结果标为 stale）
         iv = hist_vol
 
     if volume < th.vol_min or oi < th.oi_min:
@@ -578,11 +601,12 @@ def _process_row(
     if strategy in ("sell_put", "sell_call") and roc is not None and roc > th.roc_max:
         return None
 
-    # IV 溢价（IV 相对历史波动率的超额；正值对卖方有利）
-    iv_premium = round((iv - hist_vol) / hist_vol * 100, 1) if hist_vol > 0 else None
+    # 期权贵不贵用同到期日的平值 IV 判断；行权价自身的 IV 含 skew，越价外越虚高
+    level_iv = atm_iv if atm_iv and quotes_live else iv
+    iv_premium = round((level_iv - hist_vol) / hist_vol * 100, 1) if hist_vol > 0 else None
 
-    iv_hv_ratio = round(iv / hist_vol, 2) if hist_vol > 0 and iv > 0 else None
-    iv_rank = calc_iv_rank(history_1y, iv)
+    iv_hv_ratio = round(level_iv / hist_vol, 2) if hist_vol > 0 else None
+    iv_rank = calc_iv_rank(history_1y, level_iv)
     greeks = calc_black_scholes(current_price, strike, dte, iv, bs_type)
     exp_move = calc_expected_move(current_price, iv, dte)
 
@@ -625,8 +649,9 @@ def _process_row(
     else:
         pop_empirical = greeks["pop"] if greeks else None
 
-    # ── P50（仅卖出策略）──
-    p50 = calc_p50(current_price, strike, premium, dte, iv, strategy)
+    # 到期时越过盈亏平衡点的模型概率
+    above = prob_above(current_price, break_even, dte, iv)
+    pop_profit = round((above if strategy in ("sell_put", "buy_call") else 1 - above) * 100, 1)
 
     theta_per_contract = None
     vega_per_contract = None
@@ -662,13 +687,15 @@ def _process_row(
         "expectedMovePct": exp_move["move_pct"],
         "maxProfit": max_profit,
         "maxLoss": max_loss,
-        "annualizedReturn": annualized_return,
-        "returnPct": return_pct,
+        # 买方付出权利金，「权利金 / 行权价」不是收益
+        "annualizedReturn": annualized_return if strategy.startswith("sell_") else None,
+        "returnPct": return_pct if strategy.startswith("sell_") else None,
         "delta": greeks["delta"] if greeks else None,
         "gamma": greeks["gamma"] if greeks else None,
         "thetaPerDay": theta_per_contract,
         "vegaPerPct": vega_per_contract,
         "impliedVolatility": round(iv * 100, 1),
+        "atmIv": round(level_iv * 100, 1),
         "histVolatility": round(hist_vol * 100, 1),
         "ivHvRatio": iv_hv_ratio,
         "ivRank": iv_rank,
@@ -679,7 +706,8 @@ def _process_row(
         "popEmpirical": pop_empirical,
         "popEmpiricalSampleSize": pop_sample_size,
         "popEmpiricalIndependentSampleSize": pop_independent_sample_size,
-        "p50": p50,
+        "popProfit": pop_profit,
+        "p50": None,   # 计算较重，只在选出最终结果后填
         "volume": volume,
         "openInterest": oi,
         "liquidityScore": liquidity_score,
@@ -688,7 +716,8 @@ def _process_row(
         "capitalRequired": capital_required,
         "aboveSma50": current_price >= sma50,
         "earningsDate": earnings_date_str,
-        "earningsRisk": bool(dte >= days_to_earnings and days_to_earnings >= 0),
+        "earningsKnown": earnings_date_str is not None or symbol in ETFS,
+        "earningsRisk": bool(0 <= days_to_earnings <= dte),
         "exDivDate": ex_div_date,
         "dividendRisk": dividend_risk,
         "gapRiskCount": gap_risk_count,
@@ -758,13 +787,13 @@ def _process_ticker(
         days_to_div = 999
         if ex_div_date:
             try:
-                days_to_div = (datetime.strptime(ex_div_date, "%Y-%m-%d") - today).days
+                days_to_div = (date.fromisoformat(ex_div_date) - today.date()).days
             except ValueError:
                 ex_div_date = None
 
         gap_risk_count = int((daily_ret < -0.05).sum())
 
-        # 期权链数据源：Tradier → CBOE → yfinance 兜底
+        # 期权链数据源见 chains.fetch，都取不到时用 yfinance 兜底
         src_data, source = chains.fetch(symbol, dte_min, dte_max, 4)
         source = source or "yfinance"
 
@@ -803,7 +832,10 @@ def _process_ticker(
                 except Exception as e:
                     logger.warning("[scanner] %s %s option_chain 失败: %s", symbol, date_str, e)
                     continue
-                puts_df, calls_df = chain.puts, chain.calls
+                solved = chains.solve_iv({"puts": chain.puts, "calls": chain.calls}, current_price, dte_val)
+                puts_df, calls_df = solved["puts"], solved["calls"]
+            atm_ivs = [v for v in (_atm_iv(puts_df, current_price), _atm_iv(calls_df, current_price)) if v]
+            atm_iv = sum(atm_ivs) / len(atm_ivs) if atm_ivs else None
 
             for strategy in strategies:
                 rows = puts_df if strategy in ("sell_put", "buy_put") else calls_df
@@ -833,6 +865,7 @@ def _process_ticker(
                         best_effort=best_effort,
                         underlying_change_pct=underlying_change_pct,
                         source=source,
+                        atm_iv=atm_iv,
                     )
                     if item:
                         results.append(item)
@@ -903,7 +936,8 @@ def scan_options(
         results.sort(key=lambda r: (abs(abs(r["delta"]) - 0.20), r["bidAskSpreadPct"],
                                     -r["netReturnPct"], r["symbol"], r["expirationDate"], r["strike"]))
     else:
-        results.sort(key=lambda x: x["score"], reverse=True)
+        # 跨财报的 IV 虚高会抬高评分，一律排在不跨财报的后面
+        results.sort(key=lambda x: (x["earningsRisk"], -x["score"]))
 
     seen: set[tuple] = set()
     top: list[dict] = []
@@ -915,4 +949,8 @@ def scan_options(
         if len(top) >= 50:
             break
 
+    if not simple:
+        for r in top:
+            r["p50"] = calc_p50(r["currentPrice"], r["strike"], r["premium"], r["dte"],
+                                r["impliedVolatility"] / 100, r["strategy"])
     return top

@@ -1,7 +1,7 @@
 """
 波动率分析：期限结构、skew（偏斜）、真实 IV 历史快照。
 
-数据来自 chains.fetch 的期权链（Alpaca → Tradier → CBOE）。这些来源都不提供历史 IV，
+数据来自 chains.fetch 的期权链（Tradier → Alpaca → CBOE）。这些来源都不提供历史 IV，
 因此每次分析时把当日 ATM IV30 快照进 iv_history 表，逐步积累出真实的
 IV Rank / Percentile（替代原先用历史波动率 HV 近似的做法）。
 """

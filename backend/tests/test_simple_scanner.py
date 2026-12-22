@@ -88,7 +88,8 @@ def test_each_expiry_uses_its_own_full_history_horizon(monkeypatch):
     monkeypatch.setattr(scanner, "_process_row", process)
     scanner._process_ticker("SPY", ["sell_put"], datetime(2026, 10, 20, 15),
                             30, 45, {}, {}, True, False)
-    assert seen == [("2026-11-19", 80), ("2026-12-04", 69)]
+    # 30 天约 20.7 个交易日，45 天约 31.1 个
+    assert seen == [("2026-11-19", 100 - 21), ("2026-12-04", 100 - 31)]
 
 
 def test_budget_filter_runs_before_selecting_one_contract_per_symbol(monkeypatch):

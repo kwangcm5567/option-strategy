@@ -3,6 +3,8 @@ Black-Scholes Greeks 计算模块
 所有函数都基于标准 Black-Scholes 公式。
 """
 import math
+
+import numpy as np
 import pandas as pd
 
 _RISK_FREE_RATE = 0.05  # 无风险利率近似值（美国国债收益率）
@@ -16,6 +18,41 @@ def _norm_cdf(x: float) -> float:
 def _norm_pdf(x: float) -> float:
     """标准正态分布概率密度函数"""
     return math.exp(-0.5 * x ** 2) / math.sqrt(2 * math.pi)
+
+
+def trading_days(dte: int) -> int:
+    """日历天数换算成交易日数。"""
+    return max(1, round(dte * 252 / 365))
+
+
+def bs_price(spot: float, strike: float, dte: float, iv: float, opt_type: str,
+             r: float = _RISK_FREE_RATE) -> float:
+    """Black-Scholes 期权理论价（per share）。"""
+    T = dte / 365.0
+    if T <= 0:
+        # 到期日：内在价值
+        return max(0.0, (spot - strike) if opt_type == "call" else (strike - spot))
+    if iv <= 0 or spot <= 0 or strike <= 0:
+        return 0.0
+    d1 = (math.log(spot / strike) + (r + 0.5 * iv ** 2) * T) / (iv * math.sqrt(T))
+    d2 = d1 - iv * math.sqrt(T)
+    if opt_type == "call":
+        return spot * _norm_cdf(d1) - strike * math.exp(-r * T) * _norm_cdf(d2)
+    return strike * math.exp(-r * T) * _norm_cdf(-d2) - spot * _norm_cdf(-d1)
+
+
+def implied_vol(price: float, spot: float, strike: float, dte: int, opt_type: str) -> float | None:
+    """由期权价格反推 IV（小数）；价格低于内在价值等无解时返回 None。"""
+    lo, hi = 0.01, 5.0
+    if dte <= 0 or not bs_price(spot, strike, dte, lo, opt_type) < price < bs_price(spot, strike, dte, hi, opt_type):
+        return None
+    for _ in range(25):
+        mid = (lo + hi) / 2
+        if bs_price(spot, strike, dte, mid, opt_type) < price:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
 
 
 def calc_black_scholes(
@@ -98,6 +135,15 @@ def calc_iv_rank(history_df: pd.DataFrame, current_iv_decimal: float) -> float:
         return 50.0
 
 
+def prob_above(current_price: float, level: float, dte: int, iv: float, r: float = _RISK_FREE_RATE) -> float:
+    """到期价高于 level 的模型概率（0–1）。"""
+    if level <= 0:
+        return 1.0
+    T = max(dte, 1) / 365
+    d2 = (math.log(current_price / level) + (r - 0.5 * iv ** 2) * T) / (iv * math.sqrt(T))
+    return _norm_cdf(d2)
+
+
 def calc_p50(
     current_price: float,
     strike: float,
@@ -108,27 +154,40 @@ def calc_p50(
     r: float = _RISK_FREE_RATE,
 ) -> float | None:
     """
-    P50：到期时实现至少 50% 最大获利的概率。
-    sell_put  : P(S_T >= K - P/2)  → stock stays above 50%-profit threshold
-    sell_call : P(S_T <= K + P/2)  → stock stays below 50%-profit threshold
+    P50：到期前任一收盘时，期权理论价跌到权利金一半以下（可半价买回）的概率（%）。
+    假设 IV 不变。做法：每个交易日求出对应的股价门槛，再让股价分布逐日推进，
+    越过门槛的部分记为已止盈。
     """
-    T = dte / 365.0
-    if T <= 0 or iv <= 0 or current_price <= 0:
+    if strategy not in ("sell_put", "sell_call") or dte <= 0 or iv <= 0 or current_price <= 0 or premium <= 0:
         return None
-    try:
-        if strategy == "sell_put":
-            k_adj = strike - premium / 2
-            if k_adj <= 0:
-                return 99.9
-            d2 = (math.log(current_price / k_adj) + (r - 0.5 * iv ** 2) * T) / (iv * math.sqrt(T))
-            return round(_norm_cdf(d2) * 100, 1)
-        if strategy == "sell_call":
-            k_adj = strike + premium / 2
-            d2 = (math.log(current_price / k_adj) + (r - 0.5 * iv ** 2) * T) / (iv * math.sqrt(T))
-            return round(_norm_cdf(-d2) * 100, 1)
-        return None
-    except Exception:
-        return None
+    kind = "put" if strategy == "sell_put" else "call"
+    # 换成「朝获利方向为正」的对数价格，两种策略共用一套推进逻辑
+    side = 1 if kind == "put" else -1
+    days = trading_days(dte)
+    dt = dte / 365 / days
+    sd = iv * math.sqrt(dt)
+    drift = side * (r - 0.5 * iv ** 2) * dt
+
+    half = 5 * iv * math.sqrt(dte / 365)
+    x, step = np.linspace(-half, half, 201, retstep=True)
+    move = (x[:, None] - x[None, :] - drift) / sd
+    transition = np.exp(-0.5 * move ** 2) / (sd * math.sqrt(2 * math.pi)) * step
+
+    # 第一天从单点出发，之后逐日推进尚未止盈的分布
+    alive = np.exp(-0.5 * ((x - drift) / sd) ** 2) / (sd * math.sqrt(2 * math.pi)) * step
+    for day in range(1, days + 1):
+        if day > 1:
+            alive = transition @ alive
+        left = dte * (days - day) / days
+        lo, hi = -half - step, half + step
+        for _ in range(20):
+            mid = (lo + hi) / 2
+            if bs_price(current_price * math.exp(side * mid), strike, left, iv, kind, r) <= premium / 2:
+                hi = mid
+            else:
+                lo = mid
+        alive = alive * np.clip((hi - (x - step / 2)) / step, 0, 1)
+    return round(min(100.0, max(0.0, (1 - float(alive.sum())) * 100)), 1)
 
 
 def calc_expected_move(current_price: float, iv_decimal: float, dte: int) -> dict:
