@@ -7,12 +7,14 @@
 import logging
 import math
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from . import cboe
+from . import chains, history
 from .greeks import calc_black_scholes
+from .payoff import _bs_price
 from .scanner import TICKERS
 
 logger = logging.getLogger(__name__)
@@ -75,20 +77,13 @@ def _vertical(short_row, long_row, spot: float, dte: int, kind: str, exp: str) -
     if not sg or not lg:
         return None
 
-    short_sign = -1 if is_credit else (1 if kind == "bull_call" else -1)
-    # 组合 Greeks：短腿取负号，长腿取正号（借记价差里“短腿”其实是更远的买入…统一处理）
+    # 组合 Greeks = 买入腿 − 卖出腿，信用和借记价差相同
+    net_delta = round(lg["delta"] - sg["delta"], 3)
+    net_theta = round((lg["theta_day"] - sg["theta_day"]) * 100, 2)
+    net_vega = round((lg["vega_1pct"] - sg["vega_1pct"]) * 100, 2)
+    pop = None
     if is_credit:
-        net_delta = round(-sg["delta"] + lg["delta"], 3)
-        net_theta = round((-sg["theta_day"] + lg["theta_day"]) * 100, 2)
-        net_vega = round((-sg["vega_1pct"] + lg["vega_1pct"]) * 100, 2)
         pop = round(sg["pop"] if opt_type == "put" else 100 - sg["pop"], 1)
-        short_delta = abs(sg["delta"])
-    else:
-        net_delta = round(sg["delta"] - lg["delta"], 3)
-        net_theta = round((sg["theta_day"] - lg["theta_day"]) * 100, 2)
-        net_vega = round((sg["vega_1pct"] - lg["vega_1pct"]) * 100, 2)
-        pop = None
-        short_delta = abs(sg["delta"])
 
     return {
         "type": "vertical",
@@ -109,7 +104,7 @@ def _vertical(short_row, long_row, spot: float, dte: int, kind: str, exp: str) -
         "netDelta": net_delta,
         "netTheta": net_theta,
         "netVega": net_vega,
-        "shortDelta": round(short_delta, 3),
+        "shortDelta": round(abs(sg["delta"]), 3),
         "capitalRequired": max_loss,
         "legs": [
             {"action": "sell", "type": opt_type, "strike": sk, "premium": round(float(short_row["mid"]), 2),
@@ -121,8 +116,10 @@ def _vertical(short_row, long_row, spot: float, dte: int, kind: str, exp: str) -
 
 
 def _iron_condor(bull_put: dict, bear_call: dict, spot: float, exp: str, dte: int) -> dict:
-    total_credit = (bull_put["netCredit"] or 0) + (bear_call["netCredit"] or 0)
-    max_loss = round(max(bull_put["maxLoss"], bear_call["maxLoss"]), 2)
+    total_credit = bull_put["netCredit"] + bear_call["netCredit"]
+    wing_width = max(bull_put["width"], bear_call["width"])
+    # 到期时最多只有一侧亏损，两侧信用都能抵扣
+    max_loss = round((wing_width - total_credit) * 100, 2)
     max_profit = round(total_credit * 100, 2)
     return {
         "type": "iron_condor",
@@ -136,9 +133,10 @@ def _iron_condor(bull_put: dict, bear_call: dict, spot: float, exp: str, dte: in
         "netCredit": round(total_credit, 2),
         "maxProfit": max_profit,
         "maxLoss": max_loss,
-        "lowerBreakEven": bull_put["breakEven"],
-        "upperBreakEven": bear_call["breakEven"],
-        "wingWidth": bull_put["width"],
+        "lowerBreakEven": round(bull_put["shortStrike"] - total_credit, 2),
+        "upperBreakEven": round(bear_call["shortStrike"] + total_credit, 2),
+        "wingWidth": wing_width,
+        "creditWidthPct": round(total_credit / wing_width * 100, 1),
         "riskReward": round(max_profit / max_loss, 2) if max_loss > 0 else None,
         "netDelta": round(bull_put["netDelta"] + bear_call["netDelta"], 3),
         "netTheta": round(bull_put["netTheta"] + bear_call["netTheta"], 2),
@@ -150,8 +148,17 @@ def _iron_condor(bull_put: dict, bear_call: dict, spot: float, exp: str, dte: in
     }
 
 
+def _realized_vol(symbol: str) -> float | None:
+    """近一年日收益的年化波动率；历史不足时返回 None。"""
+    hist = history.daily(symbol)
+    if len(hist) < 60:
+        return None
+    vol = float(hist["Close"].pct_change().dropna().std() * math.sqrt(252))
+    return vol if vol > 0 else None
+
+
 def _straddle_strangle(calls: pd.DataFrame, puts: pd.DataFrame, spot: float,
-                       exp: str, dte: int, wide: bool) -> dict | None:
+                       exp: str, dte: int, wide: bool, realized_vol: float | None) -> dict | None:
     """买入跨式(wide=False)/宽跨(wide=True)：财报前 / 预期大波动时用。"""
     if calls.empty or puts.empty:
         return None
@@ -172,6 +179,12 @@ def _straddle_strangle(calls: pd.DataFrame, puts: pd.DataFrame, spot: float,
         return None
 
     exp_move = spot * ((float(call_row["impliedVolatility"]) + float(put_row["impliedVolatility"])) / 2) * math.sqrt(dte / 365)
+    # 波动优势：按实际波动重新估值后比现价贵多少。拿 IV 算的预期波动去比权利金没有意义，
+    # 因为权利金本身就是 IV 定出来的，结果恒为正。
+    move_edge = None
+    if realized_vol:
+        fair = _bs_price(spot, ck, dte, realized_vol, "call") + _bs_price(spot, pk, dte, realized_vol, "put")
+        move_edge = round((fair - debit) / debit * 100, 1)
     return {
         "type": "strangle" if wide else "straddle",
         "strategy": "long_strangle" if wide else "long_straddle",
@@ -186,7 +199,8 @@ def _straddle_strangle(calls: pd.DataFrame, puts: pd.DataFrame, spot: float,
         "upperBreakEven": round(ck + debit, 2),
         "expectedMove": round(exp_move, 2),
         "breakEvenMove": round(debit, 2),
-        "moveEdge": round((exp_move - debit) / debit * 100, 1) if debit > 0 else None,
+        "moveEdge": move_edge,
+        "realizedVol": round(realized_vol * 100, 1) if realized_vol else None,
         "netDelta": round(cg["delta"] + pg["delta"], 3),
         "netVega": round((cg["vega_1pct"] + pg["vega_1pct"]) * 100, 2),
         "netTheta": round((cg["theta_day"] + pg["theta_day"]) * 100, 2),
@@ -206,8 +220,7 @@ def _score_spread(s: dict) -> float:
     t = s["type"]
     if t in ("vertical", "iron_condor"):
         if s.get("netCredit"):
-            cw = (s.get("creditWidthPct") or
-                  (s["netCredit"] / s.get("wingWidth", 1) * 100 if t == "iron_condor" else 0))
+            cw = s.get("creditWidthPct")
             cw_score = min(1.0, cw / 40) if cw else 0.3
             pop_score = (s.get("pop") or 60) / 100
             rr_score = min(1.0, (s.get("riskReward") or 0.3) / 0.6)
@@ -217,37 +230,39 @@ def _score_spread(s: dict) -> float:
         else:  # debit vertical
             rr_score = min(1.0, (s.get("riskReward") or 0.5) / 1.5)
             return round(rr_score * 0.6 + 0.4, 4)
-    # straddle/strangle：波动率相对便宜（预期波动 > 盈亏平衡）时得分高
+    # straddle/strangle：期权相对实际波动便宜时得分高；没有历史数据时给中性分
     edge = s.get("moveEdge") or 0
     return round(min(1.0, max(0.0, 0.5 + edge / 100)), 4)
 
 
 # ─── 单标的价差构建 ──────────────────────────────────────────────────────────
 
-def _build_for_ticker(symbol: str, strategy: str, dte_min: int, dte_max: int) -> list[dict]:
+def _build_for_ticker(symbol: str, strategy: str, dte_min: int, dte_max: int) -> list[dict] | None:
+    """返回 None 表示取不到期权链。"""
     try:
-        data = cboe.fetch(symbol)
+        data, _ = chains.fetch(symbol, dte_min, dte_max, 3)
         if not data:
-            return []
+            return None
         spot = data.get("current_price")
-        chains = data.get("chains") or {}
-        if not spot or not chains:
-            return []
+        chain_map = data.get("chains") or {}
+        if not spot or not chain_map:
+            return None
 
-        today = datetime.now()
-        valid = [(e, (datetime.strptime(e, "%Y-%m-%d") - today).days) for e in sorted(chains.keys())]
+        today = datetime.now(ZoneInfo("America/New_York")).date()
+        valid = [(e, (date.fromisoformat(e) - today).days) for e in sorted(chain_map)]
         valid = [(e, d) for e, d in valid if dte_min <= d <= dte_max]
         if len(valid) > 3:
             valid = [valid[0], valid[len(valid) // 2], valid[-1]]
 
+        realized_vol = _realized_vol(symbol) if strategy in ("long_straddle", "long_strangle") else None
         out = []
         for exp, dte in valid:
-            calls = _clean(chains[exp]["calls"])
-            puts = _clean(chains[exp]["puts"])
+            calls = _clean(chain_map[exp]["calls"])
+            puts = _clean(chain_map[exp]["puts"])
 
-            if strategy in ("bull_put", "iron_condor"):
+            if strategy == "bull_put":
                 out.extend(_scan_credit_verticals(puts, spot, dte, "bull_put", exp))
-            if strategy in ("bear_call", "iron_condor"):
+            if strategy == "bear_call":
                 out.extend(_scan_credit_verticals(calls, spot, dte, "bear_call", exp))
             if strategy == "bull_call":
                 out.extend(_scan_debit_verticals(calls, spot, dte, "bull_call", exp))
@@ -256,7 +271,8 @@ def _build_for_ticker(symbol: str, strategy: str, dte_min: int, dte_max: int) ->
             if strategy == "iron_condor":
                 out.extend(_scan_iron_condors(calls, puts, spot, dte, exp))
             if strategy in ("long_straddle", "long_strangle"):
-                s = _straddle_strangle(calls, puts, spot, exp, dte, wide=(strategy == "long_strangle"))
+                s = _straddle_strangle(calls, puts, spot, exp, dte, wide=(strategy == "long_strangle"),
+                                       realized_vol=realized_vol)
                 if s:
                     out.append(s)
 
@@ -267,7 +283,7 @@ def _build_for_ticker(symbol: str, strategy: str, dte_min: int, dte_max: int) ->
         return out
     except Exception as e:
         logger.warning("[spreads] %s 错误: %s", symbol, e)
-        return []
+        return None
 
 
 def _scan_credit_verticals(df: pd.DataFrame, spot: float, dte: int, kind: str, exp: str) -> list[dict]:
@@ -336,7 +352,8 @@ def _scan_iron_condors(calls: pd.DataFrame, puts: pd.DataFrame, spot: float, dte
     # 各取评分最高的一个组合成对称 IC
     bp = max(bull_puts, key=lambda x: _score_spread(x))
     bc = max(bear_calls, key=lambda x: _score_spread(x))
-    return [_iron_condor(bp, bc, spot, exp, dte)]
+    ic = _iron_condor(bp, bc, spot, exp, dte)
+    return [ic] if ic["maxLoss"] > 0 else []
 
 
 # ─── 主扫描 ───────────────────────────────────────────────────────────────────
@@ -352,14 +369,21 @@ def scan_spreads(strategy: str = "bull_put", dte_min: int = 20, dte_max: int = 5
     if strategy not in _SPREAD_STRATEGIES:
         strategy = "bull_put"
 
+    chains.prefetch_quotes(list(TICKERS))
     results: list[dict] = []
+    tickers_with_data = 0
     with ThreadPoolExecutor(max_workers=6) as pool:
         futures = {
             pool.submit(_build_for_ticker, sym, strategy, dte_min, dte_max): sym
             for sym in TICKERS
         }
         for fut in as_completed(futures):
-            results.extend(fut.result())
+            rows = fut.result()
+            if rows is not None:
+                tickers_with_data += 1
+                results.extend(rows)
+    if tickers_with_data == 0:
+        raise chains.DataSourceUnavailable(chains.UNAVAILABLE_MSG)
 
     results.sort(key=lambda x: x["score"], reverse=True)
 

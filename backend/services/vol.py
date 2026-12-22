@@ -1,18 +1,20 @@
 """
 波动率分析：期限结构、skew（偏斜）、真实 IV 历史快照。
 
-数据来自 CBOE 期权链（已含每个 strike 的 IV）。CBOE 不提供历史 IV，
+数据来自 chains.fetch 的期权链（Alpaca → Tradier → CBOE）。这些来源都不提供历史 IV，
 因此每次分析时把当日 ATM IV30 快照进 iv_history 表，逐步积累出真实的
 IV Rank / Percentile（替代原先用历史波动率 HV 近似的做法）。
 """
 import logging
 import math
-from datetime import datetime
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
 from database import get_conn
-from . import cboe
+from . import chains
+from .greeks import calc_black_scholes
 
 logger = logging.getLogger(__name__)
 
@@ -104,28 +106,45 @@ def _skew_curve(chain_df: pd.DataFrame, spot: float) -> list[dict]:
     ]
 
 
+def _iv30(term: list[dict]) -> float | None:
+    """由期限结构按总方差线性插值出 30 天 ATM IV（%）。"""
+    below = [t for t in term if t["dte"] <= 30]
+    above = [t for t in term if t["dte"] >= 30]
+    if not below or not above:
+        nearest = min(term, key=lambda t: abs(t["dte"] - 30), default=None)
+        return nearest["atmIv"] if nearest and 20 <= nearest["dte"] <= 45 else None
+    a, b = below[-1], above[0]
+    if a["dte"] == b["dte"]:
+        return a["atmIv"]
+    va, vb = a["atmIv"] ** 2 * a["dte"], b["atmIv"] ** 2 * b["dte"]
+    v30 = va + (vb - va) * (30 - a["dte"]) / (b["dte"] - a["dte"])
+    return round(math.sqrt(v30 / 30), 1)
+
+
 def analyze(symbol: str) -> dict | None:
     """
     返回 {symbol, spot, termStructure, skew, ivRank}。
     termStructure: 各到期的 ATM IV（call/put 平均）+ DTE。
     skew: 最近一个 30–45 DTE 到期的 put/call IV 曲线 + 25Δ risk reversal。
     """
-    data = cboe.fetch(symbol)
+    data, _ = chains.fetch(symbol, 1, 400, 8)
     if not data:
         return None
 
     spot = data.get("current_price")
-    chains = data.get("chains") or {}
-    if not spot or not chains:
+    # 期限结构只抽样 8 个到期日，另取 25–55 天的给 skew 和 IV30 用
+    near, _ = chains.fetch(symbol, 25, 55, 2)
+    chain_map = {**(data.get("chains") or {}), **((near or {}).get("chains") or {})}
+    if not spot or not chain_map:
         return None
 
-    today = datetime.now()
+    today = datetime.now(ZoneInfo("America/New_York")).date()
     term = []
-    for exp in sorted(chains.keys()):
-        dte = (datetime.strptime(exp, "%Y-%m-%d") - today).days
+    for exp in sorted(chain_map):
+        dte = (date.fromisoformat(exp) - today).days
         if dte < 1:
             continue
-        cc = chains[exp]
+        cc = chain_map[exp]
         call_iv = _atm_iv(cc["calls"], spot)
         put_iv = _atm_iv(cc["puts"], spot)
         ivs = [v for v in (call_iv, put_iv) if v]
@@ -148,12 +167,12 @@ def analyze(symbol: str) -> dict | None:
 
     skew_data = None
     if skew_exp:
-        cc = chains[skew_exp]
+        cc = chain_map[skew_exp]
+        skew_dte = next(t["dte"] for t in term if t["expiration"] == skew_exp)
         put_curve = _skew_curve(cc["puts"], spot)
         call_curve = _skew_curve(cc["calls"], spot)
-        # 25Δ risk reversal 近似：OTM call IV − OTM put IV（用 ±5% moneyness 代理）
-        otm_put = _iv_at_moneyness(put_curve, 0.95)
-        otm_call = _iv_at_moneyness(call_curve, 1.05)
+        otm_put = _iv_at_25_delta(put_curve, spot, skew_dte, "put")
+        otm_call = _iv_at_25_delta(call_curve, spot, skew_dte, "call")
         rr = round(otm_call - otm_put, 1) if (otm_put and otm_call) else None
         skew_data = {
             "expiration": skew_exp,
@@ -164,7 +183,7 @@ def analyze(symbol: str) -> dict | None:
                        if otm_put and _iv_at_moneyness(put_curve, 1.0) else None,
         }
 
-    iv30 = data.get("iv30")
+    iv30 = _iv30(term)
     if iv30:
         snapshot_iv(symbol, iv30)
     iv_rank = real_iv_rank(symbol, iv30) if iv30 else None
@@ -185,6 +204,19 @@ def analyze(symbol: str) -> dict | None:
         "structureShape": structure_shape,
         "skew": skew_data,
     }
+
+
+def _iv_at_25_delta(curve: list[dict], spot: float, dte: int, opt_type: str) -> float | None:
+    """取 |Delta| 最接近 0.25 的行权价的 IV；最近的也偏离 0.10 以上时返回 None。"""
+    best = None
+    for p in curve:
+        g = calc_black_scholes(spot, p["strike"], dte, p["iv"] / 100, opt_type)
+        if not g:
+            continue
+        gap = abs(abs(g["delta"]) - 0.25)
+        if best is None or gap < best[0]:
+            best = (gap, p["iv"])
+    return best[1] if best and best[0] <= 0.10 else None
 
 
 def _iv_at_moneyness(curve: list[dict], target: float) -> float | None:

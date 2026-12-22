@@ -19,15 +19,15 @@ function getStrategyColor(strategy) {
 }
 
 function getActionPlan(option) {
-  const { strategy, symbol, strike, expiry, premium, dte, currentPrice, winRate, annualizedReturn } = option;
+  const { strategy, symbol, strike, expirationDate: expiry, premium, dte, currentPrice, popEmpirical, annualizedReturn } = option;
   const perContract = Math.round((premium ?? 0) * 100);
-  const wrPct   = winRate != null          ? `${(winRate * 100).toFixed(0)}%`          : 'N/A';
-  const annPct  = annualizedReturn != null ? `${(annualizedReturn * 100).toFixed(0)}%` : 'N/A';
+  const wrPct   = popEmpirical != null     ? `${popEmpirical.toFixed(0)}%`     : 'N/A';
+  const annPct  = annualizedReturn != null ? `${annualizedReturn.toFixed(0)}%` : 'N/A';
 
   switch (strategy) {
     case 'sell_put':
       return `卖出 ${symbol} $${strike} Put，到期日 ${expiry}（${dte} 天），收取权利金 $${perContract}/张。` +
-        `盈亏平衡价 $${((strike ?? 0) - (premium ?? 0)).toFixed(2)}，历史胜率 ${wrPct}，年化回报 ${annPct}。` +
+        `盈亏平衡价 $${((strike ?? 0) - (premium ?? 0)).toFixed(2)}，历史未触及率 ${wrPct}，年化回报 ${annPct}。` +
         `目标：股价高于 $${strike} 到期则全赚；50% 止盈时以 $${Math.round((premium ?? 0) * 0.5 * 100)}/张 买回平仓。`;
 
     case 'buy_call': {
@@ -69,9 +69,9 @@ export function generateReport(options, { scanTime, filters } = {}) {
 
   const tableRows = options.map((opt, i) => {
     const color = getStrategyColor(opt.strategy);
-    const wr = opt.winRate != null ? `${(opt.winRate * 100).toFixed(0)}%` : '—';
-    const ann = opt.annualizedReturn != null ? `${(opt.annualizedReturn * 100).toFixed(0)}%` : '—';
-    const wrColor = opt.winRate != null && opt.winRate >= 0.75 ? '#059669' : '#d97706';
+    const wr = opt.popEmpirical != null ? `${opt.popEmpirical.toFixed(0)}%` : '—';
+    const ann = opt.annualizedReturn != null ? `${opt.annualizedReturn.toFixed(0)}%` : '—';
+    const wrColor = opt.popEmpirical != null && opt.popEmpirical >= 75 ? '#059669' : '#d97706';
     return `
       <tr>
         <td style="text-align:center;font-weight:700;color:#374151">${i + 1}</td>
@@ -79,7 +79,7 @@ export function generateReport(options, { scanTime, filters } = {}) {
         <td><span style="background:${color}18;color:${color};border:1px solid ${color}40;padding:2px 8px;border-radius:4px;font-size:0.78rem;font-weight:700;white-space:nowrap">${getStrategyLabel(opt.strategy)}</span></td>
         <td style="text-align:right;font-weight:700">$${opt.strike}</td>
         <td style="text-align:right">$${Math.round((opt.premium ?? 0) * 100)}/张</td>
-        <td style="text-align:center;white-space:nowrap">${opt.expiry ?? '—'}</td>
+        <td style="text-align:center;white-space:nowrap">${opt.expirationDate ?? '—'}</td>
         <td style="text-align:center">${opt.dte ?? '—'} 天</td>
         <td style="text-align:center;font-weight:700;color:${wrColor}">${wr}</td>
         <td style="text-align:center;font-weight:700;color:#2563eb">${ann}</td>
@@ -97,7 +97,7 @@ export function generateReport(options, { scanTime, filters } = {}) {
       : '';
     const deltaStr  = opt.delta != null ? `<div style="${kpiStyle}"><div style="${kpiLabelStyle}">Delta</div><div style="${kpiValStyle}">${opt.delta.toFixed(2)}</div></div>` : '';
     const priceStr  = opt.currentPrice != null ? `<div style="${kpiStyle}"><div style="${kpiLabelStyle}">当前股价</div><div style="${kpiValStyle}">$${opt.currentPrice.toFixed(2)}</div></div>` : '';
-    const sigmaStr  = opt.sigma != null ? `<div style="${kpiStyle}"><div style="${kpiLabelStyle}">σ 距离</div><div style="${kpiValStyle}">${opt.sigma.toFixed(2)}σ</div></div>` : '';
+    const sigmaStr  = opt.stdDistance != null ? `<div style="${kpiStyle}"><div style="${kpiLabelStyle}">σ 距离</div><div style="${kpiValStyle}">${opt.stdDistance.toFixed(2)}σ</div></div>` : '';
     return `
       <div style="page-break-inside:avoid;background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:1.25rem 1.5rem;margin-bottom:1rem;border-left:4px solid ${color}">
         <div style="display:flex;align-items:center;gap:0.75rem;flex-wrap:wrap;margin-bottom:0.85rem">
@@ -108,9 +108,9 @@ export function generateReport(options, { scanTime, filters } = {}) {
         <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(145px,1fr));gap:0.55rem;margin-bottom:0.9rem">
           <div style="${kpiStyle}"><div style="${kpiLabelStyle}">行权价</div><div style="${kpiValStyle}">$${opt.strike}</div></div>
           <div style="${kpiStyle}"><div style="${kpiLabelStyle}">权利金</div><div style="${kpiValStyle}">$${(opt.premium ?? 0).toFixed(2)}/股（$${Math.round((opt.premium ?? 0) * 100)}/张）</div></div>
-          <div style="${kpiStyle}"><div style="${kpiLabelStyle}">到期日 / DTE</div><div style="${kpiValStyle}">${opt.expiry ?? '—'} / ${opt.dte ?? '—'} 天</div></div>
-          <div style="${kpiStyle}"><div style="${kpiLabelStyle}">历史胜率</div><div style="font-weight:700;font-size:0.92rem;color:${opt.winRate != null && opt.winRate >= 0.75 ? '#059669' : '#d97706'}">${opt.winRate != null ? (opt.winRate * 100).toFixed(0) + '%' : '—'}</div></div>
-          <div style="${kpiStyle}"><div style="${kpiLabelStyle}">年化回报</div><div style="font-weight:700;font-size:0.92rem;color:#2563eb">${opt.annualizedReturn != null ? (opt.annualizedReturn * 100).toFixed(0) + '%' : '—'}</div></div>
+          <div style="${kpiStyle}"><div style="${kpiLabelStyle}">到期日 / DTE</div><div style="${kpiValStyle}">${opt.expirationDate ?? '—'} / ${opt.dte ?? '—'} 天</div></div>
+          <div style="${kpiStyle}"><div style="${kpiLabelStyle}">历史触及/未触及</div><div style="font-weight:700;font-size:0.92rem;color:${opt.popEmpirical != null && opt.popEmpirical >= 75 ? '#059669' : '#d97706'}">${opt.popEmpirical != null ? opt.popEmpirical.toFixed(0) + '%' : '—'}</div></div>
+          <div style="${kpiStyle}"><div style="${kpiLabelStyle}">年化回报</div><div style="font-weight:700;font-size:0.92rem;color:#2563eb">${opt.annualizedReturn != null ? opt.annualizedReturn.toFixed(0) + '%' : '—'}</div></div>
           <div style="${kpiStyle}"><div style="${kpiLabelStyle}">IV Rank</div><div style="${kpiValStyle}">${opt.ivRank != null ? opt.ivRank.toFixed(0) + '%' : '—'}</div></div>
           ${deltaStr}${priceStr}${sigmaStr}
         </div>
@@ -161,7 +161,7 @@ tr:hover td{background:#f8fafc}
   <h2>📋 快速参考一览</h2>
   <table>
     <thead>
-      <tr><th>#</th><th>标的</th><th>策略</th><th>行权价</th><th>权利金</th><th>到期日</th><th>DTE</th><th>历史胜率</th><th>年化回报</th><th>IV Rank</th></tr>
+      <tr><th>#</th><th>标的</th><th>策略</th><th>行权价</th><th>权利金</th><th>到期日</th><th>DTE</th><th>历史触及/未触及</th><th>年化回报</th><th>IV Rank</th></tr>
     </thead>
     <tbody>${tableRows}</tbody>
   </table>

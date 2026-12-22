@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 import yfinance as yf
 
-from . import cboe
+from . import cboe, chains
 from .greeks import calc_black_scholes
 from .payoff import _bs_price
 
@@ -47,18 +47,31 @@ def _contract(chain: dict | None, pos: dict) -> dict | None:
 
 
 def _load_symbol(symbol: str, positions: list[dict], force_refresh: bool) -> dict:
-    source = cboe.fetch(symbol, force_refresh=force_refresh)
+    today = datetime.now(NY).date()
+    keyed = {}
+    cboe_data = None
+    cboe_loaded = False
     ticker = None
     yahoo_chains = {}
     quotes = {}
     for pos in positions:
         expiry = pos["expiration_date"]
+        if expiry not in keyed:
+            dte = (datetime.strptime(expiry, "%Y-%m-%d").date() - today).days
+            keyed[expiry] = chains.fetch_keyed(symbol, dte, dte, 1)
+        source, name = keyed[expiry]
         row = _contract((source or {}).get("chains", {}).get(expiry), pos)
+        if row is None:
+            if not cboe_loaded:
+                cboe_data = cboe.fetch(symbol, force_refresh=force_refresh)
+                cboe_loaded = True
+            source, name = cboe_data, "cboe"
+            row = _contract((source or {}).get("chains", {}).get(expiry), pos)
         spot = _number((source or {}).get("current_price"))
         if row is not None and spot is not None and spot > 0:
-            quotes[pos["id"]] = {**row, "spot": spot, "source": "cboe",
-                                  "quoteAsOf": source.get("quote_as_of"),
-                                  "quoteStatus": "delayed"}
+            as_of = source.get("quote_as_of")
+            quotes[pos["id"]] = {**row, "spot": spot, "source": name, "quoteAsOf": as_of,
+                                  "quoteStatus": "delayed" if name == "cboe" else "time_unknown"}
             continue
         try:
             if ticker is None:
