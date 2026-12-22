@@ -151,11 +151,12 @@ def calc_p50(
     dte: int,
     iv: float,
     strategy: str,
+    half_spread: float = 0.0,
     r: float = _RISK_FREE_RATE,
 ) -> float | None:
     """
-    P50：到期前任一收盘时，期权理论价跌到权利金一半以下（可半价买回）的概率（%）。
-    假设 IV 不变。做法：每个交易日求出对应的股价门槛，再让股价分布逐日推进，
+    P50：到期前任一收盘时，能以权利金一半以下买回的概率（%）。买回价 = 理论价 + 半个买卖价差；
+    最后一天按到期价值算，作废时不用付价差。假设 IV 和价差不变。做法：每个交易日求出对应的股价门槛，再让股价分布逐日推进，
     越过门槛的部分记为已止盈。
     """
     if strategy not in ("sell_put", "sell_call") or dte <= 0 or iv <= 0 or current_price <= 0 or premium <= 0:
@@ -179,10 +180,11 @@ def calc_p50(
         if day > 1:
             alive = transition @ alive
         left = dte * (days - day) / days
+        target = premium / 2 - (half_spread if left > 0 else 0)
         lo, hi = -half - step, half + step
         for _ in range(20):
             mid = (lo + hi) / 2
-            if bs_price(current_price * math.exp(side * mid), strike, left, iv, kind, r) <= premium / 2:
+            if bs_price(current_price * math.exp(side * mid), strike, left, iv, kind, r) <= target:
                 hi = mid
             else:
                 lo = mid

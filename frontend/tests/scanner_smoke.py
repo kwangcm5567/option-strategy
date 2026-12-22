@@ -1,6 +1,7 @@
 """Run against a local Vite server; all API traffic is mocked."""
 import json
 import re
+from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlparse
 
 from playwright.sync_api import expect, sync_playwright
@@ -26,15 +27,19 @@ def main() -> None:
         "expectedMoveUpper": 202, "expectedMoveLower": 158, "expectedMovePct": 12.2,
         "volume": 900, "openInterest": 4000, "liquidityScore": 8, "earningsRisk": False,
         "dividendRisk": False, "gapRiskCount": 1, "stdDistance": 1.1, "roc": 16.6, "source": "alpaca",
-        "earningsKnown": True, "popProfit": 80.1,
+        "earningsKnown": True, "popProfit": 80.1, "ivPremium": 10.0, "wideSpread": False,
     }
+    # IV 两项比较互相矛盾 + 价差过大
+    conflict_row = {**market_row, "symbol": "SMCI", "ivRank": 86.9, "ivHvRatio": .85, "ivPremium": -15.0,
+                    "bidAskSpreadPct": 53.3, "wideSpread": True}
+    rich_row = {**market_row, "symbol": "NFLX", "ivRank": 90.8, "ivHvRatio": 1.35, "ivPremium": 35.0}
     unknown_earnings_row = {**market_row, "symbol": "AMD", "earningsKnown": False}
     # 价外 Call，跌势：行权价在波动区间外，买 Put 应视为顺势
     call_row = {**market_row, "symbol": "KO", "strategy": "sell_call", "strike": 210}
     buy_put_row = {**market_row, "symbol": "BA", "strategy": "buy_put", "strike": 175, "distancePct": 2.8,
                    "annualizedReturn": None, "returnPct": None, "p50": None, "popProfit": 29.5, "rsi": 42,
                    "macdBullish": False, "macdAccel": False, "aboveSma50": False, "aboveSma200": False}
-    market_rows = [market_row, unknown_earnings_row, call_row, buy_put_row]
+    market_rows = [market_row, unknown_earnings_row, call_row, buy_put_row, conflict_row, rich_row]
     requests = []
     failures = []
     state = {"fail": False}
@@ -53,16 +58,18 @@ def main() -> None:
         affordable = float(params.get("max_capital", ["0"])[0]) in (0, 10000)
         rows = ([candidate] if affordable else []) if simple else market_rows
         route.fulfill(json={"data": rows, "cached": False, "profile": "simple" if simple else "advanced",
-                            "relaxed": False, "noTrade": not rows, "source": rows[0]["source"] if rows else None})
+                            "relaxed": False, "noTrade": not rows, "source": rows[0]["source"] if rows else None, "refreshing": False,
+                            "updatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds")})
 
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
         page = browser.new_page(viewport={"width": 1440, "height": 1000})
         page.on("pageerror", lambda error: failures.append(str(error)))
         page.route("**/api/**", respond)
+        page.clock.install()
         page.goto("http://127.0.0.1:5173")
         page.wait_for_load_state("networkidle")
-        expect(page.get_by_text("找到 4 个符合条件的期权", exact=False)).to_be_visible()
+        expect(page.get_by_text("找到 6 个符合条件的期权", exact=False)).to_be_visible()
         expect(page.locator(".dashboard-grid")).to_contain_text("NVDA")
         assert requests and all("profile" not in r for r in requests), requests
         expect(page.locator(".simple-scanner")).to_have_count(0)
@@ -77,6 +84,21 @@ def main() -> None:
         expect(card("KO")).to_contain_text("高于此价开始亏损")
         expect(card("BA")).not_to_contain_text("年化回报率")
         expect(card("BA")).to_contain_text("低于 SMA50 & SMA200，空头格局确认")
+        expect(card("SMCI")).to_contain_text(re.compile(r"期权贵不贵\W*适中"))
+        expect(card("SMCI")).to_contain_text("买卖价差过大（权利金的 53.3%）")
+        expect(card("NFLX")).to_contain_text(re.compile(r"期权贵不贵\W*偏贵 · 对卖方有利"))
+        expect(card("NFLX")).not_to_contain_text("买卖价差过大")
+        for symbol in ("SMCI", "NVDA"):
+            expect(card(symbol)).not_to_contain_text(re.compile("偏贵|便宜|买方占优|卖方优势"))
+        expect(page.get_by_text(re.compile(r"扫描时间：\d+[/月]\d+.*\d\d:\d\d"))).to_be_visible()
+
+        seen = len(requests)
+        page.clock.fast_forward("29:00")
+        page.wait_for_timeout(300)
+        assert len(requests) == seen, "不到 30 分钟不该重新取"
+        page.clock.fast_forward("01:30")
+        page.wait_for_timeout(300)
+        assert len(requests) == seen + 1, "满 30 分钟应自动重新取一次"
 
         page.get_by_role("button", name="简单模式 · ETF 现金担保 Put", exact=True).click()
         expect(page.get_by_role("heading", name="先看现金，再看权利金。")).to_be_visible()

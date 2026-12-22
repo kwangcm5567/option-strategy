@@ -71,7 +71,7 @@ There are no backend tests and no frontend test suite currently.
 
 `main.py` is just the app shell + CORS + `/` and `/api/health`. Logic is split into:
 - `routers/` — `scanner` (`/api/scan`, `/api/analyze/{symbol}`, `/api/simulate-roll/{symbol}`), `chain`, `positions`, `market`, `earnings`, `news`, `portfolio`, `analytics`.
-- `services/` — `scanner` (core scan + filters + scoring), `greeks` (Black-Scholes via `math.erf`, no scipy), `cache` (in-memory dict, 1hr TTL), `news`.
+- `services/` — `scanner` (core scan + filters + scoring), `greeks` (Black-Scholes via `math.erf`, no scipy), `cache` (in-memory dict; scan results count as fresh for 30 min), `finnhub` (earnings dates, optional `FINNHUB_API_KEY`), `news`.
 - `database.py` + `positions.db` — SQLite for tracked positions.
 
 **Core scan — `services/scanner.py`:**
@@ -122,7 +122,7 @@ These rules are enforced by the project's Claude Code settings and cannot be ove
 ## Key Constraints & Gotchas
 
 - **Deps in `backend/requirements.txt`** (`fastapi`, `uvicorn`, `yfinance`, `pandas`, `vaderSentiment`). Greeks use `math.erf` — no scipy/numpy needed beyond what pandas pulls in.
-- **Slow first scan** — a cold scan across ~50 tickers takes ~20s+ even with the thread pool; results cache 1hr (keyed by strategy/DTE/IV-rank/mode). The frontend `/api/health` warm-up ping mitigates Render free-tier cold start (the service sleeps when idle).
+- **Slow first scan** — a cold scan across ~50 tickers takes ~20s+ even with the thread pool; results cache 30 min (keyed by strategy/DTE/IV-rank/mode). The frontend `/api/health` warm-up ping mitigates Render free-tier cold start (the service sleeps when idle).
 - **In-memory cache only** — restarting (or Render spin-down) clears it; no persistence layer. A disk cache wouldn't survive Render free-tier ephemeral fs, so it's intentionally not added.
 - **CORS is wide open** (`allow_origins=["*"]`).
 - `_calc_empirical_win_rate` converts calendar DTE to trading days via `dte * 252 / 365`.
